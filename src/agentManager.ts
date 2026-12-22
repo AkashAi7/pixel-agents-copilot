@@ -150,6 +150,7 @@ export async function launchNewTerminal(
     folderName,
     roomId: agent.roomId,
     agentType: 'claude-cli',
+    workingDirectory: cwd,
   });
 
   ensureProjectScan(
@@ -499,10 +500,16 @@ export function sendExistingAgents(
   // Include folderName, isExternal, agentSource, roomId, and agentType per agent
   const folderNames: Record<number, string> = {};
   const externalAgents: Record<number, boolean> = {};
+  const workingDirectories: Record<number, string> = {};
   const agentSources: Record<number, string> = {};
   const agentRooms: Record<number, string> = {};
   const agentTypes: Record<number, string> = {};
   for (const [id, agent] of agents) {
+    const options = agent.terminalRef?.creationOptions;
+    const cwd =
+      agent.terminalRef?.shellIntegration?.cwd ??
+      (options && 'cwd' in options ? options.cwd : undefined);
+    if (cwd) workingDirectories[id] = typeof cwd === 'string' ? cwd : cwd.fsPath;
     if (agent.folderName) {
       folderNames[id] = agent.folderName;
     }
@@ -527,12 +534,12 @@ export function sendExistingAgents(
     agentMeta,
     folderNames,
     externalAgents,
+    workingDirectories,
     agentSources,
     agentRooms,
     agentTypes,
   });
-  // Note: sendCurrentAgentStatuses is called separately AFTER layoutLoaded
-  // so that agentStatus/agentToolStart messages arrive after characters are created.
+  // The caller sends current statuses after this message.
 }
 
 export function sendCurrentAgentStatuses(

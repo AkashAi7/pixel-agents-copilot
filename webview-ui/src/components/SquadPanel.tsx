@@ -49,7 +49,13 @@ interface SquadPanelProps {
 
 type TabId = 'team' | 'decisions' | 'ralph';
 
-export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClose }: SquadPanelProps) {
+export function SquadPanel({
+  squadState,
+  ralphIssues,
+  ralphStatus,
+  rooms,
+  onClose,
+}: SquadPanelProps) {
   const [activeTab, setActiveTab] = useState<TabId>('team');
   const [intervalInput, setIntervalInput] = useState('');
   const [dispatchTarget, setDispatchTarget] = useState<Record<number, string>>({});
@@ -82,11 +88,14 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
     }
   }, [intervalInput]);
 
-  const handleDispatch = useCallback((issue: GitHubIssue) => {
-    const roomId = dispatchTarget[issue.number] ?? rooms[0]?.id;
-    if (!roomId) return;
-    vscode.postMessage({ type: 'dispatchIssueToRoom', issue, roomId });
-  }, [dispatchTarget, rooms]);
+  const handleDispatch = useCallback(
+    (issue: GitHubIssue) => {
+      const roomId = dispatchTarget[issue.number] ?? rooms[0]?.id;
+      if (!roomId) return;
+      vscode.postMessage({ type: 'dispatchIssueToRoom', issue, roomId });
+    },
+    [dispatchTarget, rooms],
+  );
 
   // formatMs / formatDate / formatRelative are defined at module scope (below)
 
@@ -98,7 +107,6 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
     border: 'none',
     borderBottom: activeTab === t ? '2px solid var(--vscode-focusBorder)' : '2px solid transparent',
     fontSize: '12px',
-    fontFamily: '"FS Pixel Sans", monospace',
   });
 
   return (
@@ -135,7 +143,7 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
             onClick={handleSquadInit}
             style={{
               padding: '3px 10px',
-              fontSize: 11,
+              fontSize: 12,
               cursor: 'pointer',
               background: 'var(--vscode-button-background)',
               color: 'var(--vscode-button-foreground)',
@@ -165,8 +173,12 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
 
       {/* Tabs */}
       <div style={{ display: 'flex', borderBottom: '1px solid var(--vscode-panel-border)' }}>
-        <button style={tabStyle('team')} onClick={() => setActiveTab('team')}>Team</button>
-        <button style={tabStyle('decisions')} onClick={() => setActiveTab('decisions')}>Decisions</button>
+        <button style={tabStyle('team')} onClick={() => setActiveTab('team')}>
+          Team
+        </button>
+        <button style={tabStyle('decisions')} onClick={() => setActiveTab('decisions')}>
+          Decisions
+        </button>
         <button style={tabStyle('ralph')} onClick={() => setActiveTab('ralph')}>
           Ralph {ralphStatus?.running ? '🟢' : '⚫'}
         </button>
@@ -179,11 +191,18 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
           <div>
             {!squadState?.isInitialised ? (
               <p style={{ color: 'var(--vscode-descriptionForeground)', fontSize: 12 }}>
-                Squad not initialised. Click <strong>Init</strong> above to scaffold the <code>.squad/</code> folder.
+                Squad not initialised. Click <strong>Init</strong> above to scaffold the{' '}
+                <code>.squad/</code> folder.
               </p>
             ) : (
               <>
-                <p style={{ fontSize: 11, color: 'var(--vscode-descriptionForeground)', marginBottom: 8 }}>
+                <p
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--vscode-descriptionForeground)',
+                    marginBottom: 8,
+                  }}
+                >
                   Squad folder: <code>{squadState.squadDir}</code>
                 </p>
                 {Object.keys(squadState.agentNames).length === 0 ? (
@@ -201,7 +220,12 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                     <tbody>
                       {Object.entries(squadState.agentNames).map(([id, name]) => (
                         <tr key={id} style={{ borderTop: '1px solid var(--vscode-panel-border)' }}>
-                          <td style={{ padding: '4px 6px', color: 'var(--vscode-descriptionForeground)' }}>
+                          <td
+                            style={{
+                              padding: '4px 6px',
+                              color: 'var(--vscode-descriptionForeground)',
+                            }}
+                          >
                             {id}
                           </td>
                           <td style={{ padding: '4px 6px', fontWeight: 500 }}>{name}</td>
@@ -241,7 +265,7 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
             ) : (
               <pre
                 style={{
-                  fontSize: 11,
+                  fontSize: 12,
                   whiteSpace: 'pre-wrap',
                   color: 'var(--vscode-foreground)',
                   background: 'var(--vscode-editor-background)',
@@ -275,11 +299,25 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                 </button>
               </div>
               {ralphStatus && (
-                <div style={{ fontSize: 11, color: 'var(--vscode-descriptionForeground)', lineHeight: 1.6 }}>
-                  <div>Status: <strong>{ralphStatus.running ? 'Running' : 'Stopped'}</strong></div>
-                  <div>Interval: <strong>{formatMs(ralphStatus.intervalMs)}</strong></div>
-                  <div>Round: <strong>{ralphStatus.round}</strong></div>
-                  {ralphStatus.lastPoll && <div>Last poll: {formatRelative(ralphStatus.lastPoll)}</div>}
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--vscode-descriptionForeground)',
+                    lineHeight: 1.6,
+                  }}
+                >
+                  <div>
+                    Status: <strong>{ralphStatus.running ? 'Running' : 'Stopped'}</strong>
+                  </div>
+                  <div>
+                    Interval: <strong>{formatMs(ralphStatus.intervalMs)}</strong>
+                  </div>
+                  <div>
+                    Round: <strong>{ralphStatus.round}</strong>
+                  </div>
+                  {ralphStatus.lastPoll && (
+                    <div>Last poll: {formatRelative(ralphStatus.lastPoll)}</div>
+                  )}
                   {ralphStatus.lastError && (
                     <div style={{ color: 'var(--vscode-errorForeground)' }}>
                       Error: {ralphStatus.lastError}
@@ -297,14 +335,16 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                   style={{
                     width: 100,
                     padding: '3px 6px',
-                    fontSize: 11,
+                    fontSize: 12,
                     background: 'var(--vscode-input-background)',
                     color: 'var(--vscode-input-foreground)',
                     border: '1px solid var(--vscode-input-border)',
                     borderRadius: 3,
                   }}
                 />
-                <button onClick={handleSetInterval} style={btnStyle}>Set</button>
+                <button onClick={handleSetInterval} style={btnStyle}>
+                  Set
+                </button>
               </div>
             </div>
 
@@ -328,10 +368,14 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                       fontSize: 12,
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <div
+                      style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}
+                    >
                       <span style={{ fontWeight: 600 }}>
                         <a
-                          onClick={() => vscode.postMessage({ type: 'openIssueUrl', url: issue.url })}
+                          onClick={() =>
+                            vscode.postMessage({ type: 'openIssueUrl', url: issue.url })
+                          }
                           style={{ cursor: 'pointer', color: 'var(--vscode-textLink-foreground)' }}
                           title={issue.url}
                         >
@@ -339,7 +383,14 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                         </a>{' '}
                         {issue.title}
                       </span>
-                      <span style={{ color: 'var(--vscode-descriptionForeground)', fontSize: 11, whiteSpace: 'nowrap', marginLeft: 8 }}>
+                      <span
+                        style={{
+                          color: 'var(--vscode-descriptionForeground)',
+                          fontSize: 12,
+                          whiteSpace: 'nowrap',
+                          marginLeft: 8,
+                        }}
+                      >
                         {formatDate(issue.createdAt)}
                       </span>
                     </div>
@@ -349,7 +400,7 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                           <span
                             key={l.name}
                             style={{
-                              fontSize: 10,
+                              fontSize: 12,
                               padding: '1px 5px',
                               borderRadius: 8,
                               background: 'var(--vscode-badge-background)',
@@ -364,10 +415,12 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 6 }}>
                       <select
                         value={dispatchTarget[issue.number] ?? rooms[0]?.id ?? ''}
-                        onChange={(e) => setDispatchTarget((prev) => ({ ...prev, [issue.number]: e.target.value }))}
+                        onChange={(e) =>
+                          setDispatchTarget((prev) => ({ ...prev, [issue.number]: e.target.value }))
+                        }
                         style={{
                           flex: 1,
-                          fontSize: 11,
+                          fontSize: 12,
                           padding: '2px 4px',
                           background: 'var(--vscode-dropdown-background)',
                           color: 'var(--vscode-dropdown-foreground)',
@@ -398,13 +451,12 @@ export function SquadPanel({ squadState, ralphIssues, ralphStatus, rooms, onClos
 
 const btnStyle: React.CSSProperties = {
   padding: '3px 10px',
-  fontSize: 11,
+  fontSize: 12,
   cursor: 'pointer',
   background: 'var(--vscode-button-secondaryBackground)',
   color: 'var(--vscode-button-secondaryForeground)',
   border: '1px solid var(--vscode-button-border, transparent)',
   borderRadius: 3,
-  fontFamily: '"FS Pixel Sans", monospace',
 };
 
 function formatMs(ms: number): string {

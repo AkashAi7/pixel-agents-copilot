@@ -170,7 +170,7 @@ export function AgentTaskPanel({
 
   return (
     <div
-      className="absolute right-0 top-0 bottom-0 flex flex-col font-pixel"
+      className="absolute right-0 top-0 bottom-0 flex flex-col font-ui"
       style={{
         width: '280px',
         background: 'var(--color-bg-dark)',

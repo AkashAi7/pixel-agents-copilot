@@ -105,7 +105,19 @@ export async function getPixelAgentsFrame(window: Page): Promise<Frame> {
 
       try {
         const btn = await frame.waitForSelector('button:has-text("+ Agent")', { timeout: 2_000 });
-        if (btn) return frame;
+        if (!btn) continue;
+        const frameElement = await frame.frameElement();
+        const bounds = await frameElement.boundingBox();
+        const root = frame.locator('.hq-root');
+        if (
+          bounds &&
+          bounds.width > 0 &&
+          bounds.height > 0 &&
+          (await btn.isVisible()) &&
+          (await root.isVisible())
+        ) {
+          return frame;
+        }
       } catch {
         // not this frame, keep looking
       }

@@ -1,498 +1,113 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { toMajorMinor } from './changelogData.js';
-import { ActivityFeed } from './components/ActivityFeed.js';
-import { AgentTaskPanel } from './components/AgentTaskPanel.js';
-import { AuditPanel } from './components/AuditPanel.js';
-import { BottomToolbar } from './components/BottomToolbar.js';
-import { ChangelogModal } from './components/ChangelogModal.js';
+import { FACTORY_WORKER_IDS } from '../../shared/factory.js';
 import { CreateAgentModal } from './components/CreateAgentModal.js';
-import { CreateRoomModal } from './components/CreateRoomModal.js';
-import { DebugView } from './components/DebugView.js';
-import { EditActionBar } from './components/EditActionBar.js';
-import { MigrationNotice } from './components/MigrationNotice.js';
-import { RoomsPanel } from './components/RoomsPanel.js';
 import { SettingsModal } from './components/SettingsModal.js';
-import { SpawnAgentModal } from './components/SpawnAgentModal.js';
-import { SquadPanel } from './components/SquadPanel.js';
-import { Tooltip } from './components/Tooltip.js';
-import { Modal } from './components/ui/Modal.js';
-import { VersionIndicator } from './components/VersionIndicator.js';
-import { ZoomControls } from './components/ZoomControls.js';
-import { useEditorActions } from './hooks/useEditorActions.js';
-import { useEditorKeyboard } from './hooks/useEditorKeyboard.js';
+import type { ObservedAgent } from './components/team/model.js';
+import { TeamHQ } from './components/team/TeamHQ.js';
 import { useExtensionMessages } from './hooks/useExtensionMessages.js';
-import { OfficeCanvas } from './office/components/OfficeCanvas.js';
-import { ToolOverlay } from './office/components/ToolOverlay.js';
-import { EditorState } from './office/editor/editorState.js';
-import { EditorToolbar } from './office/editor/EditorToolbar.js';
+import { useFactory } from './hooks/useFactory.js';
 import { OfficeState } from './office/engine/officeState.js';
-import { isRotatable } from './office/layout/furnitureCatalog.js';
-import { EditTool } from './office/types.js';
 import { isBrowserRuntime } from './runtime.js';
 import { vscode } from './vscodeApi.js';
 
-// Game state lives outside React — updated imperatively by message handlers
-const officeStateRef = { current: null as OfficeState | null };
-const editorState = new EditorState();
-
-function getOfficeState(): OfficeState {
-  if (!officeStateRef.current) {
-    officeStateRef.current = new OfficeState();
-  }
-  return officeStateRef.current;
+// Session events and avatar palettes share the same character registry.
+let officeState: OfficeState;
+function getOfficeState() {
+  return (officeState ??= new OfficeState());
 }
 
-function App() {
-  // Browser runtime (dev or static dist): dispatch mock messages after the
-  // useExtensionMessages listener has been registered.
+export default function App() {
+  const {
+    agents,
+    agentTools,
+    agentStatuses,
+    watchAllSessions,
+    setWatchAllSessions,
+    hooksEnabled,
+    setHooksEnabled,
+    rooms,
+    agentSources,
+    externalAgents,
+    workingDirectories,
+    agentTypes,
+    squadState,
+  } = useExtensionMessages(getOfficeState);
+  const factory = useFactory();
+  const [modal, setModal] = useState<'settings' | 'agent' | null>(null);
+
   useEffect(() => {
     if (isBrowserRuntime) {
       void import('./browserMock.js').then(({ dispatchMockMessages }) => dispatchMockMessages());
     }
   }, []);
 
-  const editor = useEditorActions(getOfficeState, editorState);
-
-  const isEditDirty = useCallback(
-    () => editor.isEditMode && editor.isDirty,
-    [editor.isEditMode, editor.isDirty],
-  );
-
-  const {
+  const observedAgents = useMemo<ObservedAgent[]>(() => {
+    const os = getOfficeState();
+    return agents
+      .filter((id) => !FACTORY_WORKER_IDS.some((worker) => worker === id))
+      .map((id) => {
+        const character = os.characters.get(id);
+        return {
+          id,
+          name:
+            squadState?.agentNames?.[id] ??
+            character?.label ??
+            character?.folderName ??
+            `Agent ${id}`,
+          kind: agentTypes[id] ?? 'Agent',
+          source: agentSources[id],
+          external: externalAgents[id],
+          workingDirectory: workingDirectories[id],
+          palette: character?.palette ?? id % 6,
+          hueShift: character?.hueShift ?? 0,
+          status: agentStatuses[id],
+          tools: agentTools[id] ?? [],
+        };
+      });
+  }, [
     agents,
-    selectedAgent,
+    agentSources,
+    externalAgents,
+    workingDirectories,
     agentTools,
     agentStatuses,
-    subagentTools,
-    subagentCharacters,
-    layoutReady,
-    layoutWasReset,
-    loadedAssets,
-    workspaceFolders,
-    externalAssetDirectories,
-    lastSeenVersion,
-    extensionVersion,
-    watchAllSessions,
-    setWatchAllSessions,
-    alwaysShowLabels,
-    hooksEnabled,
-    setHooksEnabled,
-    hooksInfoShown,
-    rooms,
-    agentCounts,
-    agentRooms,
-    auditEntries,
-    activityFeed,
+    agentTypes,
     squadState,
-    ralphIssues,
-    ralphStatus,
-  } = useExtensionMessages(getOfficeState, editor.setLastSavedLayout, isEditDirty);
+  ]);
 
-  // Show migration notice once layout reset is detected
-  const [migrationNoticeDismissed, setMigrationNoticeDismissed] = useState(false);
-  const showMigrationNotice = layoutWasReset && !migrationNoticeDismissed;
-
-  const [isChangelogOpen, setIsChangelogOpen] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isHooksInfoOpen, setIsHooksInfoOpen] = useState(false);
-  const [hooksTooltipDismissed, setHooksTooltipDismissed] = useState(false);
-  const [isDebugMode, setIsDebugMode] = useState(false);
-  const [alwaysShowOverlay, setAlwaysShowOverlay] = useState(false);
-  const [isSpawnModalOpen, setIsSpawnModalOpen] = useState(false);
-  const [taskPanelAgentId, setTaskPanelAgentId] = useState<number | null>(null);
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
-  const [isAuditOpen, setIsAuditOpen] = useState(false);
-  const [isCreateAgentOpen, setIsCreateAgentOpen] = useState(false);
-  const [isCreateRoomOpen, setIsCreateRoomOpen] = useState(false);
-  const [isSquadOpen, setIsSquadOpen] = useState(false);
-
-  const currentMajorMinor = toMajorMinor(extensionVersion);
-
-  const handleWhatsNewDismiss = useCallback(() => {
-    vscode.postMessage({ type: 'setLastSeenVersion', version: currentMajorMinor });
-  }, [currentMajorMinor]);
-
-  const handleOpenChangelog = useCallback(() => {
-    setIsChangelogOpen(true);
-    vscode.postMessage({ type: 'setLastSeenVersion', version: currentMajorMinor });
-  }, [currentMajorMinor]);
-
-  // Sync alwaysShowOverlay from persisted settings
-  useEffect(() => {
-    setAlwaysShowOverlay(alwaysShowLabels);
-  }, [alwaysShowLabels]);
-
-  const handleToggleDebugMode = useCallback(() => setIsDebugMode((prev) => !prev), []);
-  const handleToggleAlwaysShowOverlay = useCallback(() => {
-    setAlwaysShowOverlay((prev) => {
-      const newVal = !prev;
-      vscode.postMessage({ type: 'setAlwaysShowLabels', enabled: newVal });
-      return newVal;
-    });
-  }, []);
-
-  const handleSelectAgent = useCallback((id: number) => {
-    vscode.postMessage({ type: 'focusAgent', id });
-  }, []);
-
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  const [editorTickForKeyboard, setEditorTickForKeyboard] = useState(0);
-  useEditorKeyboard(
-    editor.isEditMode,
-    editorState,
-    editor.handleDeleteSelected,
-    editor.handleRotateSelected,
-    editor.handleToggleState,
-    editor.handleUndo,
-    editor.handleRedo,
-    useCallback(() => setEditorTickForKeyboard((n) => n + 1), []),
-    editor.handleToggleEditMode,
-  );
-
-  const handleCloseAgent = useCallback((id: number) => {
-    vscode.postMessage({ type: 'closeAgent', id });
-    // Also close the task panel if it was showing this agent
-    setTaskPanelAgentId((prev) => (prev === id ? null : prev));
-  }, []);
-
-  const handleClick = useCallback((agentId: number) => {
-    // If clicked agent is a sub-agent, focus the parent instead
-    const os = getOfficeState();
-    const meta = os.subagentMeta.get(agentId);
-    const focusId = meta ? meta.parentAgentId : agentId;
-    vscode.postMessage({ type: 'focusAgent', id: focusId });
-    // Open the task panel for the clicked agent (or its parent)
-    setTaskPanelAgentId(focusId);
-  }, []);
-
-  const officeState = getOfficeState();
-
-  // Force dependency on editorTickForKeyboard to propagate keyboard-triggered re-renders
-  void editorTickForKeyboard;
-
-  // Show "Press R to rotate" hint when a rotatable item is selected or being placed
-  const showRotateHint =
-    editor.isEditMode &&
-    (() => {
-      if (editorState.selectedFurnitureUid) {
-        const item = officeState
-          .getLayout()
-          .furniture.find((f) => f.uid === editorState.selectedFurnitureUid);
-        if (item && isRotatable(item.type)) return true;
-      }
-      if (
-        editorState.activeTool === EditTool.FURNITURE_PLACE &&
-        isRotatable(editorState.selectedFurnitureType)
-      ) {
-        return true;
-      }
-      return false;
-    })();
-
-  if (!layoutReady) {
-    return <div className="w-full h-full flex items-center justify-center ">Loading...</div>;
-  }
+  const workerPalette = useCallback((worker: number) => ({ palette: worker - 1, hueShift: 0 }), []);
 
   return (
-    <div ref={containerRef} className="w-full h-full relative overflow-hidden">
-      <OfficeCanvas
-        officeState={officeState}
-        onClick={handleClick}
-        isEditMode={editor.isEditMode}
-        editorState={editorState}
-        onEditorTileAction={editor.handleEditorTileAction}
-        onEditorEraseAction={editor.handleEditorEraseAction}
-        onEditorSelectionChange={editor.handleEditorSelectionChange}
-        onDeleteSelected={editor.handleDeleteSelected}
-        onRotateSelected={editor.handleRotateSelected}
-        onDragMove={editor.handleDragMove}
-        editorTick={editor.editorTick}
-        zoom={editor.zoom}
-        onZoomChange={editor.handleZoomChange}
-        panRef={editor.panRef}
+    <div className="w-full h-full relative overflow-hidden">
+      <TeamHQ
+        {...factory}
+        observed={observedAgents}
+        workerPalette={workerPalette}
+        leadPalette={2}
+        onNewAgent={() => setModal('agent')}
+        onOpenSettings={() => setModal('settings')}
+        onFocusAgent={(id) => vscode.postMessage({ type: 'focusAgent', id })}
+        onMessageAgent={(id, text) => vscode.postMessage({ type: 'messageAgent', id, text })}
       />
-
-      {!isDebugMode ? (
-        <>
-          <ZoomControls zoom={editor.zoom} onZoomChange={editor.handleZoomChange} />
-
-          {/* Vignette overlay */}
-          <div
-            className="absolute inset-0 pointer-events-none"
-            style={{ background: 'var(--vignette)' }}
-          />
-
-          {editor.isEditMode && editor.isDirty && (
-            <EditActionBar editor={editor} editorState={editorState} />
-          )}
-
-          {showRotateHint && (
-            <div
-              className="absolute left-1/2 -translate-x-1/2 z-11 bg-accent-bright text-white text-sm py-3 px-8 rounded-none border-2 border-accent shadow-pixel pointer-events-none whitespace-nowrap"
-              style={{ top: editor.isDirty ? 64 : 8 }}
-            >
-              Rotate (R)
-            </div>
-          )}
-
-          {editor.isEditMode &&
-            (() => {
-              const selUid = editorState.selectedFurnitureUid;
-              const selColor = selUid
-                ? (officeState.getLayout().furniture.find((f) => f.uid === selUid)?.color ?? null)
-                : null;
-              return (
-                <EditorToolbar
-                  activeTool={editorState.activeTool}
-                  selectedTileType={editorState.selectedTileType}
-                  selectedFurnitureType={editorState.selectedFurnitureType}
-                  selectedFurnitureUid={selUid}
-                  selectedFurnitureColor={selColor}
-                  floorColor={editorState.floorColor}
-                  wallColor={editorState.wallColor}
-                  selectedWallSet={editorState.selectedWallSet}
-                  onToolChange={editor.handleToolChange}
-                  onTileTypeChange={editor.handleTileTypeChange}
-                  onFloorColorChange={editor.handleFloorColorChange}
-                  onWallColorChange={editor.handleWallColorChange}
-                  onWallSetChange={editor.handleWallSetChange}
-                  onSelectedFurnitureColorChange={editor.handleSelectedFurnitureColorChange}
-                  onFurnitureTypeChange={editor.handleFurnitureTypeChange}
-                  loadedAssets={loadedAssets}
-                />
-              );
-            })()}
-
-          <ToolOverlay
-            officeState={officeState}
-            agents={agents}
-            agentTools={agentTools}
-            subagentCharacters={subagentCharacters}
-            containerRef={containerRef}
-            zoom={editor.zoom}
-            panRef={editor.panRef}
-            onCloseAgent={handleCloseAgent}
-            alwaysShowOverlay={alwaysShowOverlay}
-          />
-        </>
-      ) : (
-        <DebugView
-          agents={agents}
-          selectedAgent={selectedAgent}
-          agentTools={agentTools}
-          agentStatuses={agentStatuses}
-          subagentTools={subagentTools}
-          onSelectAgent={handleSelectAgent}
-        />
+      {modal === 'agent' && (
+        <CreateAgentModal rooms={rooms} selectedRoomId={null} onClose={() => setModal(null)} />
       )}
-
-      {/* Hooks first-run tooltip */}
-      {!hooksInfoShown && !hooksTooltipDismissed && (
-        <Tooltip
-          title="Instant Detection Active"
-          position="top-right"
-          onDismiss={() => {
-            setHooksTooltipDismissed(true);
-            vscode.postMessage({ type: 'setHooksInfoShown' });
+      {modal === 'settings' && (
+        <SettingsModal
+          onClose={() => setModal(null)}
+          watchAllSessions={watchAllSessions}
+          onToggleWatchAllSessions={() => {
+            setWatchAllSessions(!watchAllSessions);
+            vscode.postMessage({ type: 'setWatchAllSessions', enabled: !watchAllSessions });
           }}
-        >
-          <span className="text-sm text-text leading-none">
-            Your agents now respond in real-time.{' '}
-            <span
-              className="text-accent cursor-pointer underline"
-              onClick={() => {
-                setIsHooksInfoOpen(true);
-                setHooksTooltipDismissed(true);
-                vscode.postMessage({ type: 'setHooksInfoShown' });
-              }}
-            >
-              View more
-            </span>
-          </span>
-        </Tooltip>
-      )}
-
-      {/* Hooks info modal */}
-      <Modal
-        isOpen={isHooksInfoOpen}
-        onClose={() => setIsHooksInfoOpen(false)}
-        title="Instant Detection is ON"
-        zIndex={52}
-      >
-        <div className="text-base text-text px-10" style={{ lineHeight: 1.4 }}>
-          <p className="mb-8">Your Pixel Agents office now reacts in real-time:</p>
-          <ul className="mb-8 pl-18 list-disc m-0">
-            <li className="text-sm mb-2">Permission prompts appear instantly</li>
-            <li className="text-sm mb-2">Turn completions detected the moment they happen</li>
-            <li className="text-sm mb-2">Sound notifications play immediately</li>
-          </ul>
-          <p className="mb-12 text-text-muted">
-            This works through Claude Code Hooks, small event listeners that notify Pixel Agents
-            whenever something happens in your Claude sessions.
-          </p>
-          <div className="text-center">
-            <button
-              onClick={() => setIsHooksInfoOpen(false)}
-              className="py-4 px-20 text-lg bg-accent text-white border-2 border-accent rounded-none cursor-pointer shadow-pixel"
-            >
-              Got it
-            </button>
-          </div>
-          <p className="mt-8 text-xs text-text-muted text-center">
-            To disable, go to Settings {'>'} Instant Detection
-          </p>
-        </div>
-      </Modal>
-
-      <RoomsPanel
-        rooms={rooms}
-        agentCounts={agentCounts}
-        selectedRoomId={selectedRoomId}
-        onSelectRoom={(id) => {
-          setSelectedRoomId(id);
-          if (id) {
-            setIsAuditOpen(true);
-            // Smoothly pan the camera to the first agent sitting in this room
-            const os = getOfficeState();
-            const roomAgentId = Object.keys(agentRooms)
-              .map(Number)
-              .find((aid) => agentRooms[aid] === id && os.characters.has(aid));
-            if (roomAgentId !== undefined) {
-              os.cameraFollowId = roomAgentId;
-            }
-          } else {
-            getOfficeState().cameraFollowId = null;
-          }
-        }}
-        agentRooms={agentRooms}
-        onCreateRoom={() => setIsCreateRoomOpen(true)}
-        onSpawnAgentInRoom={(roomId) => {
-          setSelectedRoomId(roomId);
-          setIsCreateAgentOpen(true);
-        }}
-        onViewRoomLogs={(roomId) => {
-          setSelectedRoomId(roomId);
-          vscode.postMessage({ type: 'requestAudit', roomId });
-          setIsAuditOpen(true);
-        }}
-        onDeleteRoom={(roomId) => {
-          vscode.postMessage({ type: 'deleteCustomRoom', roomId });
-        }}
-      />
-
-      {!editor.isEditMode && <ActivityFeed events={activityFeed} selectedRoomId={selectedRoomId} />}
-
-      {isAuditOpen && (
-        <AuditPanel
-          room={rooms.find((r) => r.id === selectedRoomId) ?? null}
-          entries={selectedRoomId ? (auditEntries[selectedRoomId] ?? []) : []}
-          onClose={() => setIsAuditOpen(false)}
-          onClear={() => {
-            if (selectedRoomId) {
-              vscode.postMessage({ type: 'clearRoomAudit', roomId: selectedRoomId });
-            }
+          hooksEnabled={hooksEnabled}
+          onToggleHooksEnabled={() => {
+            setHooksEnabled(!hooksEnabled);
+            vscode.postMessage({ type: 'setHooksEnabled', enabled: !hooksEnabled });
           }}
         />
-      )}
-
-      {isCreateAgentOpen && (
-        <CreateAgentModal
-          rooms={rooms}
-          selectedRoomId={selectedRoomId}
-          onClose={() => setIsCreateAgentOpen(false)}
-        />
-      )}
-
-      {isCreateRoomOpen && <CreateRoomModal onClose={() => setIsCreateRoomOpen(false)} />}
-
-      {isSquadOpen && (
-        <SquadPanel
-          squadState={squadState}
-          ralphIssues={ralphIssues}
-          ralphStatus={ralphStatus}
-          rooms={rooms}
-          onClose={() => setIsSquadOpen(false)}
-        />
-      )}
-
-      <BottomToolbar
-        isEditMode={editor.isEditMode}
-        onOpenClaude={() => setIsCreateAgentOpen(true)}
-        onToggleEditMode={editor.handleToggleEditMode}
-        isSettingsOpen={isSettingsOpen}
-        onToggleSettings={() => setIsSettingsOpen((v) => !v)}
-        workspaceFolders={workspaceFolders}
-        isSquadOpen={isSquadOpen}
-        onToggleSquad={() => setIsSquadOpen((v) => !v)}
-      />
-
-      <VersionIndicator
-        currentVersion={extensionVersion}
-        lastSeenVersion={lastSeenVersion}
-        onDismiss={handleWhatsNewDismiss}
-        onOpenChangelog={handleOpenChangelog}
-      />
-
-      <ChangelogModal
-        isOpen={isChangelogOpen}
-        onClose={() => setIsChangelogOpen(false)}
-        currentVersion={extensionVersion}
-      />
-
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        isDebugMode={isDebugMode}
-        onToggleDebugMode={handleToggleDebugMode}
-        alwaysShowOverlay={alwaysShowOverlay}
-        onToggleAlwaysShowOverlay={handleToggleAlwaysShowOverlay}
-        externalAssetDirectories={externalAssetDirectories}
-        watchAllSessions={watchAllSessions}
-        onToggleWatchAllSessions={() => {
-          const newVal = !watchAllSessions;
-          setWatchAllSessions(newVal);
-          vscode.postMessage({ type: 'setWatchAllSessions', enabled: newVal });
-        }}
-        hooksEnabled={hooksEnabled}
-        onToggleHooksEnabled={() => {
-          const newVal = !hooksEnabled;
-          setHooksEnabled(newVal);
-          vscode.postMessage({ type: 'setHooksEnabled', enabled: newVal });
-        }}
-      />
-
-      {/* Agent real-time task panel (shown when an agent is clicked) */}
-      <AgentTaskPanel
-        agentId={taskPanelAgentId}
-        agentTools={agentTools}
-        agentStatuses={agentStatuses}
-        subagentCharacters={subagentCharacters}
-        subagentTools={subagentTools}
-        agentRooms={agentRooms}
-        onClose={() => setTaskPanelAgentId(null)}
-        onCloseAgent={handleCloseAgent}
-        onViewRoomLog={(roomId) => {
-          setSelectedRoomId(roomId);
-          vscode.postMessage({ type: 'requestAudit', roomId });
-          setIsAuditOpen(true);
-          setTaskPanelAgentId(null);
-        }}
-      />
-
-      {/* Spawn agent modal (+ Agent button) */}
-      <SpawnAgentModal
-        isOpen={isSpawnModalOpen}
-        onClose={() => setIsSpawnModalOpen(false)}
-        workspaceFolders={workspaceFolders}
-      />
-
-      {showMigrationNotice && (
-        <MigrationNotice onDismiss={() => setMigrationNoticeDismissed(true)} />
       )}
     </div>
   );
 }
-
-export default App;

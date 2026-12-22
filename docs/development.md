@@ -28,7 +28,10 @@ cd server && npm install && cd ..
 npm run build
 ```
 
-Press **F5** in VS Code to open the **Extension Development Host** — a separate VS Code window with the extension loaded from `dist/`.
+Press **F5** in VS Code to run the full compile (host, webview, hooks and assets) and open the
+workspace in a separate **Extension Development Host**. The build does not update the installed
+extension. If the original window already owns the repository's factory, use **Open Git folder…**
+in the test window to select a separate test repository.
 
 ---
 
@@ -80,6 +83,35 @@ You can also start this from the command palette: **Tasks: Run Task → Mocked P
 
 ## Build Scripts
 
+### Factory validation
+
+Set `PIXEL_E2E_VSIX` to a local VSIX path when running `npm run test:vscode:hq` to install
+and test that package in isolated VS Code windows instead of loading the workspace build.
+This does not replace any extensions in your normal profile.
+
+The focused factory suite uses temporary Git repositories and deterministic worker adapters;
+it does not call a model by default:
+
+```powershell
+npm --prefix server test -- --run __tests__/factory.test.ts
+npm run check-types
+npm run build:webview
+node_modules\.bin\playwright.cmd test --config e2e\factory.config.ts
+```
+
+The browser suite checks the goal-command bridge, truthful browser-only behavior, worker/task
+states, keyboard focus, and 320/768/1024/1440-pixel layouts. Windows uses installed Microsoft Edge;
+other platforms use Playwright Chromium. No model calls are made by the browser suite.
+
+An opt-in smoke test runs the real, authenticated `copilot` CLI against a disposable greeting-file
+fixture, verifies the generated file, and integrates it. This uses your Copilot account/quota:
+
+```powershell
+$env:PIXEL_FACTORY_COPILOT_SMOKE = '1'
+npm --prefix server test -- --run __tests__/factory.test.ts -t "authenticated Copilot"
+Remove-Item Env:PIXEL_FACTORY_COPILOT_SMOKE
+```
+
 | Command                 | What it does                                               |
 | ----------------------- | ---------------------------------------------------------- |
 | `npm run build`         | Full production build (type-check + lint + esbuild + vite) |
@@ -130,7 +162,16 @@ npm run e2e
 
 # Step-by-step debug mode
 npm run e2e:debug
+
+# Run the repeatable Agent HQ regression
+npm run test:agent-hq
 ```
+
+`npm run test:agent-hq` compiles the extension, runs the factory service tests,
+runs the factory webview tests, and then launches an isolated real VS Code
+window to verify that Team HQ opens, settings close in place, and an
+individual Claude agent can be messaged. The same command is available from
+the **Test Agent HQ in VS Code** task.
 
 On the first run, `@vscode/test-electron` downloads a stable VS Code release into `.vscode-test/` (~200 MB). Subsequent runs use the cache.
 
@@ -170,11 +211,13 @@ All magic numbers and strings must be centralized:
 
 Pixel Agents uses a strict pixel art aesthetic. All UI components must follow these rules, enforced by custom ESLint rules in `eslint-rules/pixel-agents-rules.mjs`:
 
-| Rule               | Scope               | What it checks                                              |
-| ------------------ | ------------------- | ----------------------------------------------------------- |
-| `no-inline-colors` | Extension + Webview | No hex/rgb/hsl literals outside `constants.ts`              |
-| `pixel-shadow`     | Webview             | Box shadows must use `var(--pixel-shadow)` or `2px 2px 0px` |
-| `pixel-font`       | Webview             | Font family must reference FS Pixel Sans                    |
+| Rule               | Scope               | What it checks                                                                   |
+| ------------------ | ------------------- | -------------------------------------------------------------------------------- |
+| `no-inline-colors` | Extension + Webview | No hex/rgb/hsl literals outside `constants.ts`                                   |
+| `pixel-shadow`     | Webview             | Box shadows must use `var(--pixel-shadow)` or `2px 2px 0px`                      |
+| `pixel-font`       | Webview             | Inline font families must reference FS Pixel Sans; prefer inheriting the UI font |
+
+Text uses VS Code's UI font and a 13px base scale (defined in `webview-ui/src/index.css`) for readability; FS Pixel Sans is reserved for small decorative accents via the `font-pixel` class.
 
 Design rules:
 
@@ -214,6 +257,6 @@ The publish workflow (`.github/workflows/publish.yml`) automates releases to bot
 
 To update the bundled default layout:
 
-1. Design the layout in the Extension Development Host
+1. Prepare a saved layout in `~/.pixel-agents/layout.json` for the legacy character engine
 2. Run **Pixel Agents: Export Layout as Default** from the command palette
 3. Rebuild: `npm run build`

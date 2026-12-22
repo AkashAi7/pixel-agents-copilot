@@ -62,7 +62,7 @@ export function SpawnAgentModal({ isOpen, onClose, workspaceFolders }: SpawnAgen
       }}
     >
       <div
-        className="flex flex-col pixel-panel font-pixel"
+        className="flex flex-col pixel-panel font-ui"
         style={{
           width: '360px',
           background: 'var(--color-bg-dark)',
@@ -128,7 +128,7 @@ export function SpawnAgentModal({ isOpen, onClose, workspaceFolders }: SpawnAgen
               onKeyDown={handleKeyDown}
               placeholder="Describe what you want Copilot to do…"
               rows={4}
-              className="w-full resize-none text-sm p-8 font-pixel"
+              className="w-full resize-none text-sm p-8 font-ui"
               style={{
                 background: 'var(--color-bg)',
                 border: '2px solid var(--color-border)',
@@ -152,11 +152,7 @@ export function SpawnAgentModal({ isOpen, onClose, workspaceFolders }: SpawnAgen
           <Button variant="default" size="md" onClick={onClose}>
             Cancel
           </Button>
-          <Button
-            variant="accent"
-            size="md"
-            onClick={handleLaunch}
-          >
+          <Button variant="accent" size="md" onClick={handleLaunch}>
             Open Chat
           </Button>
         </div>

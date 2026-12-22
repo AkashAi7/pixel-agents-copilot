@@ -123,7 +123,7 @@ export function RoomsPanel({
               background: 'none',
               border: 'none',
               cursor: 'pointer',
-              fontSize: 10,
+              fontSize: 12,
             }}
             title="Collapse"
           >
@@ -232,7 +232,7 @@ function ContextMenuItem({
         width: '100%',
         textAlign: 'left',
         padding: '6px 12px',
-        fontSize: 11,
+        fontSize: 12,
         background: 'none',
         border: 'none',
         cursor: 'pointer',

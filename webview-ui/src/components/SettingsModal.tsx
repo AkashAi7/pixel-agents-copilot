@@ -1,20 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { isSoundEnabled, setSoundEnabled } from '../notificationSound.js';
 import { vscode } from '../vscodeApi.js';
-import { Button } from './ui/Button.js';
-import { Checkbox } from './ui/Checkbox.js';
-import { MenuItem } from './ui/MenuItem.js';
-import { Modal } from './ui/Modal.js';
 
 interface SettingsModalProps {
-  isOpen: boolean;
   onClose: () => void;
-  isDebugMode: boolean;
-  onToggleDebugMode: () => void;
-  alwaysShowOverlay: boolean;
-  onToggleAlwaysShowOverlay: () => void;
-  externalAssetDirectories: string[];
   watchAllSessions: boolean;
   onToggleWatchAllSessions: () => void;
   hooksEnabled: boolean;
@@ -22,98 +12,65 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({
-  isOpen,
   onClose,
-  isDebugMode,
-  onToggleDebugMode,
-  alwaysShowOverlay,
-  onToggleAlwaysShowOverlay,
-  externalAssetDirectories,
   watchAllSessions,
   onToggleWatchAllSessions,
   hooksEnabled,
   onToggleHooksEnabled,
 }: SettingsModalProps) {
-  const [soundLocal, setSoundLocal] = useState(isSoundEnabled);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [sound, setSound] = useState(isSoundEnabled);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="Settings">
-      <MenuItem
+    <dialog
+      ref={dialog}
+      aria-labelledby="hq-settings-title"
+      className="hq-settings"
+      onClose={onClose}
+    >
+      <header className="hq-drawer-head">
+        <h2 id="hq-settings-title">Settings</h2>
+        <button
+          className="hq-icon"
+          aria-label="Close settings"
+          onClick={() => dialog.current?.close()}
+        >
+          ×
+        </button>
+      </header>
+      <label>
+        Sound notifications
+        <input
+          type="checkbox"
+          checked={sound}
+          onChange={(event) => {
+            const enabled = event.target.checked;
+            setSoundEnabled(enabled);
+            setSound(enabled);
+            vscode.postMessage({ type: 'setSoundEnabled', enabled });
+          }}
+        />
+      </label>
+      <label>
+        Watch all sessions
+        <input type="checkbox" checked={watchAllSessions} onChange={onToggleWatchAllSessions} />
+      </label>
+      <label>
+        Instant detection (hooks)
+        <input type="checkbox" checked={hooksEnabled} onChange={onToggleHooksEnabled} />
+      </label>
+      <button
+        className="hq-btn"
         onClick={() => {
           vscode.postMessage({ type: 'openSessionsFolder' });
-          onClose();
+          dialog.current?.close();
         }}
       >
-        Open Sessions Folder
-      </MenuItem>
-      <MenuItem
-        onClick={() => {
-          vscode.postMessage({ type: 'exportLayout' });
-          onClose();
-        }}
-      >
-        Export Layout
-      </MenuItem>
-      <MenuItem
-        onClick={() => {
-          vscode.postMessage({ type: 'importLayout' });
-          onClose();
-        }}
-      >
-        Import Layout
-      </MenuItem>
-      <MenuItem
-        onClick={() => {
-          vscode.postMessage({ type: 'addExternalAssetDirectory' });
-          onClose();
-        }}
-      >
-        Add Asset Directory
-      </MenuItem>
-      {externalAssetDirectories.map((dir) => (
-        <div key={dir} className="flex items-center justify-between py-4 px-10 gap-8">
-          <span
-            className="text-xs text-text-muted overflow-hidden text-ellipsis whitespace-nowrap"
-            title={dir}
-          >
-            {dir.split(/[/\\]/).pop() ?? dir}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => vscode.postMessage({ type: 'removeExternalAssetDirectory', path: dir })}
-            className="shrink-0"
-          >
-            x
-          </Button>
-        </div>
-      ))}
-      <Checkbox
-        label="Sound Notifications"
-        checked={soundLocal}
-        onChange={() => {
-          const newVal = !isSoundEnabled();
-          setSoundEnabled(newVal);
-          setSoundLocal(newVal);
-          vscode.postMessage({ type: 'setSoundEnabled', enabled: newVal });
-        }}
-      />
-      <Checkbox
-        label="Watch All Sessions"
-        checked={watchAllSessions}
-        onChange={onToggleWatchAllSessions}
-      />
-      <Checkbox
-        label="Instant Detection (Hooks)"
-        checked={hooksEnabled}
-        onChange={onToggleHooksEnabled}
-      />
-      <Checkbox
-        label="Always Show Labels"
-        checked={alwaysShowOverlay}
-        onChange={onToggleAlwaysShowOverlay}
-      />
-      <Checkbox label="Debug View" checked={isDebugMode} onChange={onToggleDebugMode} />
-    </Modal>
+        Open sessions folder
+      </button>
+    </dialog>
   );
 }

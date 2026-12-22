@@ -34,12 +34,19 @@ interface LoadedCharacterData {
 }
 
 let loadedCharacters: LoadedCharacterData[] | null = null;
+const characterListeners = new Set<() => void>();
+
+export function subscribeToCharacters(listener: () => void): () => void {
+  characterListeners.add(listener);
+  return () => characterListeners.delete(listener);
+}
 
 /** Set pre-colored character sprites loaded from PNG assets. Call this when characterSpritesLoaded message arrives. */
 export function setCharacterTemplates(data: LoadedCharacterData[]): void {
   loadedCharacters = data;
   // Clear cache so sprites are rebuilt from loaded data
   spriteCache.clear();
+  characterListeners.forEach((listener) => listener());
 }
 
 /** Return the number of loaded character palettes, or PALETTE_COUNT as fallback. */

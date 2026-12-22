@@ -1,8 +1,8 @@
 {
   "name": "pixel-agents-copilot",
   "displayName": "Pixel Agents (+ Copilot)",
-  "description": "Pixel art office where your AI agents (Claude Code + GitHub Copilot Chat) come to life as animated characters",
-  "version": "1.8.0",
+  "description": "Team HQ for Claude Code and GitHub Copilot: follow live agents, chat with team members, and review local delivery runs.",
+  "version": "1.12.2",
   "publisher": "AkashAi7",
   "repository": {
     "type": "git",
@@ -29,6 +29,14 @@
         "title": "Pixel Agents: Export Layout as Default"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "pixel-agents.exportDefaultLayout",
+          "when": "isDevelopment"
+        }
+      ]
+    },
     "viewsContainers": {
       "panel": [
         {
@@ -66,6 +74,10 @@
     "format:check": "prettier --check \"src/**/*.ts\" \"server/**/*.ts\" \"shared/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx,css}\" \"*.{js,mjs}\" \"webview-ui/*.{js,ts}\"",
     "test:webview": "cd webview-ui && npm test",
     "test:server": "cd server && npm test",
+    "test:factory": "cd server && npx vitest run __tests__/factory.test.ts",
+    "test:factory-ui": "playwright test --config e2e/factory.config.ts",
+    "test:vscode:hq": "playwright test --config e2e/playwright.config.ts --grep \"Agent HQ\"",
+    "test:agent-hq": "npm run compile && npm run test:factory && npm run test:factory-ui && npm run test:vscode:hq",
     "test": "npm run test:webview && npm run test:server",
     "e2e": "playwright test --config e2e/playwright.config.ts",
     "e2e:debug": "playwright test --config e2e/playwright.config.ts --debug",

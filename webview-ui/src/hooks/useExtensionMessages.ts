@@ -1,15 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import type { ActivityEvent } from '../components/ActivityFeed.js';
 import { playDoneSound, playPermissionSound, setSoundEnabled } from '../notificationSound.js';
 import type { OfficeState } from '../office/engine/officeState.js';
-import { setFloorSprites } from '../office/floorTiles.js';
-import { buildDynamicCatalog } from '../office/layout/furnitureCatalog.js';
-import { migrateLayoutColors } from '../office/layout/layoutSerializer.js';
 import { setCharacterTemplates } from '../office/sprites/spriteData.js';
 import { extractToolName } from '../office/toolUtils.js';
-import type { OfficeLayout, ToolActivity } from '../office/types.js';
-import { setWallSprites } from '../office/wallTiles.js';
+import type { ToolActivity } from '../office/types.js';
 import { vscode } from '../vscodeApi.js';
 
 export interface SubagentCharacter {
@@ -80,29 +76,6 @@ export interface SquadState {
   isInitialised: boolean;
 }
 
-interface FurnitureAsset {
-  id: string;
-  name: string;
-  label: string;
-  category: string;
-  file: string;
-  width: number;
-  height: number;
-  footprintW: number;
-  footprintH: number;
-  isDesk: boolean;
-  canPlaceOnWalls: boolean;
-  groupId?: string;
-  canPlaceOnSurfaces?: boolean;
-  backgroundTiles?: number;
-  orientation?: string;
-  state?: string;
-  mirrorSide?: boolean;
-  rotationScheme?: string;
-  animationGroup?: string;
-  frame?: number;
-}
-
 export interface WorkspaceFolder {
   name: string;
   path: string;
@@ -115,9 +88,6 @@ interface ExtensionMessageState {
   agentStatuses: Record<number, string>;
   subagentTools: Record<number, Record<string, ToolActivity[]>>;
   subagentCharacters: SubagentCharacter[];
-  layoutReady: boolean;
-  layoutWasReset: boolean;
-  loadedAssets?: { catalog: FurnitureAsset[]; sprites: Record<string, string[][]> };
   workspaceFolders: WorkspaceFolder[];
   externalAssetDirectories: string[];
   lastSeenVersion: string;
@@ -132,6 +102,9 @@ interface ExtensionMessageState {
   rooms: TeamRoom[];
   agentCounts: Record<string, number>;
   agentRooms: Record<number, string>;
+  agentSources: Record<number, string>;
+  externalAgents: Record<number, boolean>;
+  workingDirectories: Record<number, string>;
   agentTypes: Record<number, string>;
   auditEntries: Record<string, AuditEntry[]>;
   activityFeed: ActivityEvent[];
@@ -151,11 +124,7 @@ function saveAgentSeats(os: OfficeState): void {
   vscode.postMessage({ type: 'saveAgentSeats', seats });
 }
 
-export function useExtensionMessages(
-  getOfficeState: () => OfficeState,
-  onLayoutLoaded?: (layout: OfficeLayout) => void,
-  isEditDirty?: () => boolean,
-): ExtensionMessageState {
+export function useExtensionMessages(getOfficeState: () => OfficeState): ExtensionMessageState {
   const [agents, setAgents] = useState<number[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<number | null>(null);
   const [agentTools, setAgentTools] = useState<Record<number, ToolActivity[]>>({});
@@ -164,11 +133,6 @@ export function useExtensionMessages(
     Record<number, Record<string, ToolActivity[]>>
   >({});
   const [subagentCharacters, setSubagentCharacters] = useState<SubagentCharacter[]>([]);
-  const [layoutReady, setLayoutReady] = useState(false);
-  const [layoutWasReset, setLayoutWasReset] = useState(false);
-  const [loadedAssets, setLoadedAssets] = useState<
-    { catalog: FurnitureAsset[]; sprites: Record<string, string[][]> } | undefined
-  >();
   const [workspaceFolders, setWorkspaceFolders] = useState<WorkspaceFolder[]>([]);
   const [externalAssetDirectories, setExternalAssetDirectories] = useState<string[]>([]);
   const [lastSeenVersion, setLastSeenVersion] = useState('');
@@ -182,6 +146,9 @@ export function useExtensionMessages(
   const [rooms, setRooms] = useState<TeamRoom[]>([]);
   const [agentCounts, setAgentCounts] = useState<Record<string, number>>({});
   const [agentRooms, setAgentRooms] = useState<Record<number, string>>({});
+  const [agentSources, setAgentSources] = useState<Record<number, string>>({});
+  const [externalAgents, setExternalAgents] = useState<Record<number, boolean>>({});
+  const [workingDirectories, setWorkingDirectories] = useState<Record<number, string>>({});
   const [agentTypes, setAgentTypes] = useState<Record<number, string>>({});
   const [auditEntries, setAuditEntries] = useState<Record<string, AuditEntry[]>>({});
   const [activityFeed, setActivityFeed] = useState<ActivityEvent[]>([]);
@@ -190,52 +157,12 @@ export function useExtensionMessages(
   const [ralphIssues, setRalphIssues] = useState<GitHubIssue[]>([]);
   const [ralphStatus, setRalphStatus] = useState<RalphStatus | null>(null);
 
-  // Track whether initial layout has been loaded (ref to avoid re-render)
-  const layoutReadyRef = useRef(false);
-
   useEffect(() => {
-    // Buffer agents from existingAgents until layout is loaded
-    let pendingAgents: Array<{
-      id: number;
-      palette?: number;
-      hueShift?: number;
-      seatId?: string;
-      folderName?: string;
-    }> = [];
-
     const handler = (e: MessageEvent) => {
       const msg = e.data;
       const os = getOfficeState();
 
-      if (msg.type === 'layoutLoaded') {
-        // Skip external layout updates while editor has unsaved changes
-        if (layoutReadyRef.current && isEditDirty?.()) {
-          console.log('[Webview] Skipping external layout update — editor has unsaved changes');
-          return;
-        }
-        const rawLayout = msg.layout as OfficeLayout | null;
-        const layout = rawLayout && rawLayout.version === 1 ? migrateLayoutColors(rawLayout) : null;
-        if (layout) {
-          os.rebuildFromLayout(layout);
-          onLayoutLoaded?.(layout);
-        } else {
-          // Default layout — snapshot whatever OfficeState built
-          onLayoutLoaded?.(os.getLayout());
-        }
-        // Add buffered agents now that layout (and seats) are correct
-        for (const p of pendingAgents) {
-          os.addAgent(p.id, p.palette, p.hueShift, p.seatId, true, p.folderName);
-        }
-        pendingAgents = [];
-        layoutReadyRef.current = true;
-        setLayoutReady(true);
-        if (msg.wasReset) {
-          setLayoutWasReset(true);
-        }
-        if (os.characters.size > 0) {
-          saveAgentSeats(os);
-        }
-      } else if (msg.type === 'agentCreated') {
+      if (msg.type === 'agentCreated') {
         const id = msg.id as number;
         const folderName = msg.folderName as string | undefined;
         const roomId = (msg.roomId as string | undefined) ?? 'general';
@@ -243,6 +170,14 @@ export function useExtensionMessages(
         setAgents((prev) => (prev.includes(id) ? prev : [...prev, id]));
         setSelectedAgent(id);
         setAgentRooms((prev) => ({ ...prev, [id]: roomId }));
+        const agentSource = msg.agentSource as string | undefined;
+        if (msg.isExternal) setExternalAgents((prev) => ({ ...prev, [id]: true }));
+        const workingDirectory = msg.workingDirectory;
+        if (typeof workingDirectory === 'string')
+          setWorkingDirectories((prev) => ({ ...prev, [id]: workingDirectory }));
+        if (agentSource) {
+          setAgentSources((prev) => ({ ...prev, [id]: agentSource }));
+        }
         if (agentType) {
           setAgentTypes((prev) => ({ ...prev, [id]: agentType }));
         }
@@ -251,6 +186,16 @@ export function useExtensionMessages(
       } else if (msg.type === 'agentClosed') {
         const id = msg.id as number;
         setAgents((prev) => prev.filter((a) => a !== id));
+        setWorkingDirectories((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setExternalAgents((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         setSelectedAgent((prev) => (prev === id ? null : prev));
         setAgentTools((prev) => {
           if (!(id in prev)) return prev;
@@ -259,6 +204,12 @@ export function useExtensionMessages(
           return next;
         });
         setAgentStatuses((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setAgentSources((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
           delete next[id];
@@ -281,21 +232,20 @@ export function useExtensionMessages(
           { palette?: number; hueShift?: number; seatId?: string }
         >;
         const folderNames = (msg.folderNames || {}) as Record<number, string>;
-        // Buffer agents — they'll be added in layoutLoaded after seats are built
         for (const id of incoming) {
           const m = meta[id];
-          pendingAgents.push({
-            id,
-            palette: m?.palette,
-            hueShift: m?.hueShift,
-            seatId: m?.seatId,
-            folderName: folderNames[id],
-          });
+          os.addAgent(id, m?.palette, m?.hueShift, m?.seatId, true, folderNames[id]);
         }
         // Orchestrator: update room and type assignments from existing agents
         if (msg.agentRooms) {
           setAgentRooms(msg.agentRooms as Record<number, string>);
         }
+        if (msg.agentSources) {
+          setAgentSources(msg.agentSources as Record<number, string>);
+        }
+        if (msg.externalAgents) setExternalAgents(msg.externalAgents as Record<number, boolean>);
+        if (msg.workingDirectories)
+          setWorkingDirectories(msg.workingDirectories as Record<number, string>);
         if (msg.agentTypes) {
           setAgentTypes(msg.agentTypes as Record<number, string>);
         }
@@ -496,14 +446,6 @@ export function useExtensionMessages(
         }>;
         console.log(`[Webview] Received ${characters.length} pre-colored character sprites`);
         setCharacterTemplates(characters);
-      } else if (msg.type === 'floorTilesLoaded') {
-        const sprites = msg.sprites as string[][][];
-        console.log(`[Webview] Received ${sprites.length} floor tile patterns`);
-        setFloorSprites(sprites);
-      } else if (msg.type === 'wallTilesLoaded') {
-        const sets = msg.sets as string[][][][];
-        console.log(`[Webview] Received ${sets.length} wall tile set(s)`);
-        setWallSprites(sets);
       } else if (msg.type === 'workspaceFolders') {
         const folders = msg.folders as WorkspaceFolder[];
         setWorkspaceFolders(folders);
@@ -535,18 +477,6 @@ export function useExtensionMessages(
         if (Array.isArray(msg.dirs)) {
           setExternalAssetDirectories(msg.dirs as string[]);
         }
-      } else if (msg.type === 'furnitureAssetsLoaded') {
-        try {
-          const catalog = msg.catalog as FurnitureAsset[];
-          const sprites = msg.sprites as Record<string, string[][]>;
-          console.log(`📦 Webview: Loaded ${catalog.length} furniture assets`);
-          // Build dynamic catalog immediately so getCatalogEntry() works when layoutLoaded arrives next
-          buildDynamicCatalog({ catalog, sprites });
-          setLoadedAssets({ catalog, sprites });
-        } catch (err) {
-          console.error(`❌ Webview: Error processing furnitureAssetsLoaded:`, err);
-        }
-      // ── Orchestrator messages ──────────────────────────────────────────────
       } else if (msg.type === 'roomsUpdate') {
         setRooms(msg.rooms as TeamRoom[]);
         setAgentCounts(msg.agentCounts as Record<string, number>);
@@ -575,7 +505,7 @@ export function useExtensionMessages(
         setActivityFeed((prev) => [...prev, evt].slice(-100));
       } else if (msg.type === 'customAgentsUpdate') {
         setCustomAgents(msg.configs as CustomAgentConfig[]);
-      // ── Squad messages ─────────────────────────────────────────────────────
+        // ── Squad messages ─────────────────────────────────────────────────────
       } else if (msg.type === 'squadState') {
         setSquadState({
           decisions: msg.decisions as string,
@@ -590,7 +520,12 @@ export function useExtensionMessages(
         setSquadState((prev) =>
           prev
             ? { ...prev, agentNames: msg.agentNames as Record<number, string> }
-            : { decisions: '', agentNames: msg.agentNames as Record<number, string>, squadDir: '', isInitialised: false },
+            : {
+                decisions: '',
+                agentNames: msg.agentNames as Record<number, string>,
+                squadDir: '',
+                isInitialised: false,
+              },
         );
       } else if (msg.type === 'ralphIssues') {
         setRalphIssues(msg.issues as GitHubIssue[]);
@@ -601,7 +536,6 @@ export function useExtensionMessages(
     window.addEventListener('message', handler);
     vscode.postMessage({ type: 'webviewReady' });
     return () => window.removeEventListener('message', handler);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getOfficeState]);
 
   return {
@@ -611,9 +545,6 @@ export function useExtensionMessages(
     agentStatuses,
     subagentTools,
     subagentCharacters,
-    layoutReady,
-    layoutWasReset,
-    loadedAssets,
     workspaceFolders,
     externalAssetDirectories,
     lastSeenVersion,
@@ -628,6 +559,9 @@ export function useExtensionMessages(
     rooms,
     agentCounts,
     agentRooms,
+    agentSources,
+    externalAgents,
+    workingDirectories,
     agentTypes,
     auditEntries,
     activityFeed,

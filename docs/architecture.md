@@ -4,6 +4,53 @@ This document describes the technical architecture of Pixel Agents — how the e
 
 ## Overview
 
+### Managed software factory
+
+Observation and managed execution are separate. Existing transcript/hook adapters continue
+to drive observed agents. Managed workers use the Copilot CLI in bounded prompt mode,
+not chat-window automation.
+
+| Surface                              | Responsibility                                                                                                                                                                                  |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shared/factory.ts`                  | Versioned run/task/evidence/decision/thread contracts, draft and planner-output validation, Copilot JSONL event reading, dependency eligibility                                                 |
+| `src/factory/store.ts`               | Single repository owner, atomic persisted snapshots (run and pending proposal), interrupted-run recovery                                                                                        |
+| `src/factory/service.ts`             | Read-only planner and advisor, two worker slots, exclusive claims, attempt fencing, per-task threads (ask/guide/restart), decisions, live activity, shared findings, approval-gated integration |
+| `src/factory/process.ts`             | Argument-based Git/CLI execution, streamed output, command logs, timeouts and process cancellation                                                                                              |
+| `src/factory/controller.ts`          | Trusted-workspace checks, VS Code approval dialogs, typed state messages, evidence and result-file navigation                                                                                   |
+| `webview-ui/src/components/team/`    | Team HQ: agent roster and direct chats, ticket pipeline, working folders, plan and local merge review                                                                                           |
+| `webview-ui/src/hooks/useFactory.ts` | Factory event subscription and managed office characters                                                                                                                                        |
+
+Planning precedes execution: `plan` runs a read-only Copilot session (`--deny-tool=write`,
+`shell`, `url`) that returns tasks with roles, earlier-index dependencies, rationale and
+major/medium decisions. The proposal is persisted and must be approved (optionally edited)
+before it becomes a run. Copilot runs use `--output-format json`; the final
+`assistant.message` is the byte-exact reply and `tool.execution_start` events become coalesced,
+unpersisted per-task activity.
+
+The lifecycle is `queued -> gathering -> working -> verifying -> review -> integrating -> done`.
+Errors become `failed`. Failed checks, merge conflicts and combined-build failures requeue the task with the failure as harness guidance until `MAX_ATTEMPTS` (3); then the task waits for a human retry. Merges run while other workers continue; `autoMerge` merges verified tasks one at a time.
+Dependencies require `done`, not merely `review`. Completion requires every task to be
+integrated. An idle worker or a successful CLI exit cannot complete a task.
+
+Only one service owns a repository's factory. Claims are synchronously persisted before
+dispatch, with a monotonically increasing attempt number. Restarted in-flight attempts become
+failed and require explicit retry in a new worktree. There is no distributed lease protocol.
+
+Worker commits are verified in their own worktrees. Approved integration performs a no-commit
+merge in a separate integration worktree, verifies the candidate tree, and only then commits.
+Failure aborts the pending merge when possible and surfaces any recovery error. The user's
+working branch and dirty files are not changed. After completion, the HQ's **Open results** action
+opens the verified files from that integration worktree in VS Code. Existing interrupted/dirty
+integration worktrees require inspection instead of destructive automatic cleanup.
+
+Each run retains full command logs and revision-bound verification evidence. Recent shared
+findings, team decisions, and human guidance are passed to workers at task start; this is not
+Agensh's mid-turn message delivery. Questions are answered by a separate read-only session in
+the task's worktree, so they never modify the attempt. Member chats use the same read-only
+advisor with separate persisted history per repository and member, even without a run.
+They do not assign work. Auto-merge is opt-in for both manual tickets and approved plans.
+The browser preview can display the interface but cannot execute managed commands.
+
 Pixel Agents is a VS Code extension with three main layers:
 
 ```
@@ -56,11 +103,11 @@ The server starts regardless of whether hooks are enabled. Hook **installation**
 
 ### Webview (`webview-ui/src/`)
 
-A React + Canvas application that renders the pixel art office and handles user interaction. It communicates with the extension host exclusively via `postMessage`.
+A React dashboard with canvas-based pixel avatars. It communicates with the extension host exclusively via `postMessage`.
 
 | File / Directory     | Responsibility                                                                                                       |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `App.tsx`            | Composition root — wires hooks, components, and `EditActionBar`                                                      |
+| `App.tsx`            | Composition root — wires hooks, Team HQ, session settings and agent creation                                         |
 | `hooks/`             | `useExtensionMessages` (agent/tool state), `useEditorActions` (editor state), `useEditorKeyboard`                    |
 | `office/engine/`     | Game loop (`gameLoop.ts`), renderer (`renderer.ts`), character FSM (`characters.ts`), world state (`officeState.ts`) |
 | `office/layout/`     | `layoutSerializer.ts`, `tileMap.ts`, `furnitureCatalog.ts`                                                           |
@@ -114,37 +161,39 @@ All messages are plain JSON objects passed via `webview.postMessage()` (extensio
 
 ### Extension → Webview
 
-| `type`                            | Payload                                                         | Description                                       |
-| --------------------------------- | --------------------------------------------------------------- | ------------------------------------------------- |
-| `agentCreated`                    | `{ id, terminalName, palette, hueShift, seatId? }`              | New agent spawned                                 |
-| `agentClosed`                     | `{ id }`                                                        | Agent terminal closed                             |
-| `existingAgents`                  | `{ agents: AgentState[] }`                                      | Sent on webview ready — restores persisted agents |
-| `focusAgent`                      | `{ id }`                                                        | Terminal focused in VS Code                       |
-| `agentToolStart`                  | `{ agentId, toolId, toolName, isSubagent, parentId? }`          | Tool call started                                 |
-| `agentToolDone`                   | `{ agentId, toolId }`                                           | Tool call finished                                |
-| `agentToolClear`                  | `{ agentId }`                                                   | All tool state cleared (e.g. on `/clear`)         |
-| `agentStatus`                     | `{ agentId, status: 'idle'\|'waiting'\|'thinking' }`            | Agent status changed                              |
-| `layoutLoaded`                    | `{ layout: OfficeLayout }`                                      | Office layout data                                |
-| `furnitureAssetsLoaded`           | `{ catalog, sprites }`                                          | Furniture catalog + sprite data                   |
-| `floorTilesLoaded`                | `{ tiles }`                                                     | Floor tile sprites                                |
-| `wallTilesLoaded`                 | `{ tiles }`                                                     | Wall tile sprites                                 |
-| `characterSpritesLoaded`          | `{ sprites }`                                                   | 6 pre-colored character sprite sets               |
-| `settingsLoaded`                  | `{ soundEnabled, externalAssetDirectories, alwaysShowOverlay }` | User preferences                                  |
-| `externalAssetDirectoriesUpdated` | `{ dirs: string[] }`                                            | After directory add/remove                        |
+| `type`                            | Payload                                                         | Description                                                           |
+| --------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `agentCreated`                    | `{ id, terminalName, palette, hueShift, seatId? }`              | New agent spawned                                                     |
+| `agentClosed`                     | `{ id }`                                                        | Agent terminal closed                                                 |
+| `existingAgents`                  | `{ agents: AgentState[] }`                                      | Sent on webview ready — restores persisted agents                     |
+| `focusAgent`                      | `{ id }`                                                        | Terminal focused in VS Code                                           |
+| `messageAgent`                    | `{ id, text }`                                                  | Sends a message to the agent's terminal or opens Copilot Chat with it |
+| `agentToolStart`                  | `{ agentId, toolId, toolName, isSubagent, parentId? }`          | Tool call started                                                     |
+| `agentToolDone`                   | `{ agentId, toolId }`                                           | Tool call finished                                                    |
+| `agentToolClear`                  | `{ agentId }`                                                   | All tool state cleared (e.g. on `/clear`)                             |
+| `agentStatus`                     | `{ agentId, status: 'idle'\|'waiting'\|'thinking' }`            | Agent status changed                                                  |
+| `layoutLoaded`                    | `{ layout: OfficeLayout }`                                      | Office layout data                                                    |
+| `furnitureAssetsLoaded`           | `{ catalog, sprites }`                                          | Furniture catalog + sprite data                                       |
+| `floorTilesLoaded`                | `{ tiles }`                                                     | Floor tile sprites                                                    |
+| `wallTilesLoaded`                 | `{ tiles }`                                                     | Wall tile sprites                                                     |
+| `characterSpritesLoaded`          | `{ sprites }`                                                   | 6 pre-colored character sprite sets                                   |
+| `settingsLoaded`                  | `{ soundEnabled, externalAssetDirectories, alwaysShowOverlay }` | User preferences                                                      |
+| `externalAssetDirectoriesUpdated` | `{ dirs: string[] }`                                            | After directory add/remove                                            |
 
 ### Webview → Extension
 
-| `type`                         | Payload                             | Description                      |
-| ------------------------------ | ----------------------------------- | -------------------------------- |
-| `openClaude`                   | `{ skipPermissions?: boolean }`     | User clicked "+ Agent"           |
-| `focusTerminal`                | `{ id }`                            | User clicked a character         |
-| `saveLayout`                   | `{ layout: OfficeLayout }`          | Layout editor saved              |
-| `saveAgentSeats`               | `{ seats: Record<number, string> }` | Agent seat assignments updated   |
-| `exportLayout`                 | `{ layout: OfficeLayout }`          | User clicked Export in Settings  |
-| `importLayout`                 | —                                   | User clicked Import in Settings  |
-| `setSoundEnabled`              | `{ enabled: boolean }`              | Sound toggle changed             |
-| `addExternalAssetDirectory`    | —                                   | User clicked Add Asset Directory |
-| `removeExternalAssetDirectory` | `{ path: string }`                  | User removed a directory         |
+| `type`                         | Payload                             | Description                                      |
+| ------------------------------ | ----------------------------------- | ------------------------------------------------ |
+| `openClaude`                   | `{ skipPermissions?: boolean }`     | User clicked "+ Agent"                           |
+| `focusTerminal`                | `{ id }`                            | User clicked a character                         |
+| `messageAgent`                 | `{ id, text }`                      | User sent a message from an individual HQ drawer |
+| `saveLayout`                   | `{ layout: OfficeLayout }`          | Layout editor saved                              |
+| `saveAgentSeats`               | `{ seats: Record<number, string> }` | Agent seat assignments updated                   |
+| `exportLayout`                 | `{ layout: OfficeLayout }`          | User clicked Export in Settings                  |
+| `importLayout`                 | —                                   | User clicked Import in Settings                  |
+| `setSoundEnabled`              | `{ enabled: boolean }`              | Sound toggle changed                             |
+| `addExternalAssetDirectory`    | —                                   | User clicked Add Asset Directory                 |
+| `removeExternalAssetDirectory` | `{ path: string }`                  | User removed a directory                         |
 
 ---
 

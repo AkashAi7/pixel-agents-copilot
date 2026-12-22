@@ -21,7 +21,8 @@
 
 <br/>
 
-Pixel Agents turns multi-agent AI systems into something you can actually see and manage. Each agent becomes a character in a pixel art office. They walk around, sit at their desk, and visually reflect what they are doing — typing when writing code, reading when searching files, waiting when it needs your attention.
+Pixel Agents opens a team roster where you can talk to individual agents, see what they are doing, and follow a coding goal through verification and local integration.
+Team HQ does not require an office layout; existing sessions can appear as soon as they are detected.
 
 This fork extends the original to support **both Claude Code and GitHub Copilot Chat (Agent mode)**.
 
@@ -54,15 +55,140 @@ Then open the Pixel Agents panel in the Extension Development Host to watch two 
 
 ## Features
 
+### Team HQ and the software factory (local preview)
+
+**Team HQ** is the single workspace for goals, conversations, reviews and delivery.
+Open a teammate's chat while drafting a goal, then return without losing your tickets or assignments.
+Settings covers notifications, session detection and the sessions folder.
+Existing Claude/Copilot observation stays available in the HQ.
+In an empty window, use **Open Git folder…**. If the folder becomes a Git repository
+while HQ is open, or another window releases it, use **Try again**.
+
+- **Team** — before planning, choose **Engineers** (1–8, default 2). This sets the repository's
+  maximum concurrent Copilot workers, not the number of permanent processes. Each active worker
+  consumes local resources and Copilot usage. Dependencies may limit parallelism. **+ Agent**
+  opens a separate session outside the factory. Select Tech Lead, any engineer or CI for a read-only Copilot conversation
+  even before creating a goal. Chat history is saved per member in this repository. A message
+  does not create tickets, start workers, or merge code.
+- **Pipeline** — every ticket (PIX-1…) moving through Planned → Building → Checks → Review →
+  Merging → Merged.
+- **Drawer** — select a ticket to see its brief, rationale,
+  local merge review (files, +/−, checks, diff, Merge) and conversation. During a run the default is the
+  **whiteboard** of major/medium decisions with rationale and alternatives.
+
+1. Open a trusted Git repository with at least one commit. Install and authenticate the
+   `copilot` CLI (the adapter uses prompt mode with JSONL output, not the VS Code Chat clipboard).
+2. Enter the goal, the command that proves it's done (default `npm test`) and optionally a setup
+   command, then **Ask Tech Lead to plan**. A read-only Copilot session (edits, shell
+   and web denied) reads the repository and proposes tickets, dependencies, rationale and
+   decisions. Tickets that run in parallel must not edit the same files. Remove tickets or read
+   the "why", then **Approve & start**, **Re-plan**, or **Discard**. **Write tickets myself**
+   skips planning.
+3. Approve the displayed commands and Copilot usage. Engineers pick up tickets as their
+   dependencies merge.
+4. On a ticket, **Ask** gets a read-only answer about its worktree. **Tell** queues instructions
+   for the next attempt; **restart now** cancels the active attempt and requeues it. For observed
+   agents, an attached Claude terminal accepts messages directly. For local Copilot Chat, choose
+   **Open conversation** and reply in that session. Transcript-only sessions require their original UI.
+   Live agents show the terminal working directory when known; these are not factory worktrees.
+5. Verified tickets wait for **Merge** unless you explicitly enable **Auto-merge**.
+   The merge is local, not a GitHub pull request. It goes to a dedicated
+   `pixel-factory/<run-id>/integration` branch and reruns checks on the combined result while
+   the rest of the team keeps working. When the run completes, **Open results** opens the verified
+   result files in VS Code. It does not modify your branch or push to a remote.
+6. The completed whiteboard shows the absolute integration directory, branch and commit.
+   **Open folder in VS Code** opens the checked integration worktree in a new window;
+   **Reveal folder** locates it even if edits have changed it. By default it lives under
+   `.git/pixel-factory/<run-id>/integration`. The source checkout stays unchanged by default.
+   Review the integration branch, then optionally select **Update local branch…**. After
+   confirmation this fast-forwards only a clean, unchanged original branch to the verified
+   commit. It does not push. Detached, switched, dirty or diverged checkouts require manual review.
+
+**Specialists** are per-ticket assignments, not additional permanent processes. Choose Engineer,
+Designer, QA engineer, Technical writer or Demo producer on proposed or manual tickets. Use
+**Run in order** when a manual ticket depends on earlier work. Designers must deliver more
+than a written brief. Designer and Demo producer tickets always require human review before
+local integration, even with auto-merge enabled.
+
+**Demo producer** targets local projects with Playwright and a browser installed. The worker
+writes `factory-demo.cjs`; review it and its dependencies before approving `node factory-demo.cjs`
+in the task worktree. The command runs with your machine permissions, not in a sandbox.
+Use synthetic data only. Reserve `demo.webm` at the root for the recording. The harness
+checks the WebM header and includes the recording and script in Git even if ignored.
+Use **Open video** to review actual playback; a valid header alone cannot prove the content.
+The verification command still runs on both the ticket and combined result.
+
+**Agent insights** shows the latest 20 recorded events for the run, engineer or ticket.
+**Open run audit** opens a JSON snapshot for Save As, including transitions, attempts, worker
+IDs, effective tool grants at launch, checks, revisions, log paths, findings, decisions and
+ticket threads. Separate direct chats and raw process logs are not embedded. Review for sensitive
+data before sharing. This is a local operational history, not tamper-proof compliance logging.
+Old runs do not have retroactive events. Use **Reveal logs & archives** for retained files.
+Opening HQ no longer scaffolds `.squad` in new repositories; use the explicit Squad init command.
+
+Failures are handled like a team would: a failing check, a merge conflict, or a combined-build
+break sends the ticket back to an engineer with the failure as guidance, on top of the latest
+merged code, up to 3 attempts. After that the ticket waits for you (**Try again**).
+
+The factory starts from committed `HEAD`; uncommitted changes are not copied. Each attempt
+gets its own Git worktree. Setup runs in each new worktree, so dependencies must be installed
+there when needed. Setup is repeated on the worker's candidate and on each merged candidate
+so changed dependencies are installed before verification. Commands must exit zero without modifying tracked or nonignored candidate
+files to produce accepted evidence. Build outputs should be ignored by Git. Because each ticket
+is verified on its own, the planner keeps work that cannot pass the check alone together.
+
+**Pause** stops new pickups while active engineers finish. **Stop** also cancels active
+processes. Prior attempts remain for inspection. Reloaded/interrupted runs recover paused,
+never as completed. One extension window owns a repository's factory at a time.
+Use **Archive** (or **New goal** when finished) to retain the current run and start a different
+goal. Archiving does not delete code or evidence.
+
+Findings are durable and supplied at the next ticket boundary: `NOTE` is an unverified report,
+`FACT` records harness-confirmed checks/integration, and `FAIL` records failures. This
+version does not implement mid-turn peer messaging, dynamic re-planning during a run, an Agensh
+cluster connection, remote deployment, or token/cost accounting.
+
+**Workstreams:** In a trusted Git workspace, select **+** beside Jira Cloud, GitHub Projects,
+or Azure DevOps to save a board, project or ticket URL. Select the linked name to open it
+in your browser. Use **…** to edit, or clear the URL and press Enter to unlink. Each workspace
+stores one HTTPS shortcut per provider in VS Code. Use ordinary links without access tokens.
+Shortcuts do not sync items or send URLs to agents.
+
+**MCP tools:** With a goal on the board, expand **MCP tools** in the details drawer.
+**Run tool** lists tools exposed by VS Code, including available MCP tools. Start the server
+in VS Code if needed. Enter JSON, confirm the call, then review the text and share an edited
+note or press Esc to skip sharing. Recent findings go to subsequent team chats and worker
+attempts, not already running prompts.
+
+**Worker access** is separate: enter exact Copilot CLI rules such as `github-mcp-server(issue_read)`.
+Use a recent Copilot CLI supporting `copilot mcp list --json`. Each session discovers configured
+servers and disables unselected ones for that invocation, without changing global settings.
+Other servers must already be available to the CLI in the worker worktree. VS Code server
+settings are not copied. All engineers can call approved tools without further prompts,
+including on retries. Approvals expire on goal change or extension reload. Clear the list
+to revoke for future attempts. Planners and chat do not receive these grants. Tools may
+send data or modify external systems; review permissions, inputs and outputs before approving.
+
+**Safety:** worktrees isolate changes, not machine access. Use trusted repositories and
+commands only. Setup and verification execute locally with your permissions. Copilot workers
+are allowed file edits but denied shell and URL permissions; no blanket approval flags are
+used. Review your CLI configuration and repository instructions before starting. The factory's
+completion indicator means all listed tasks integrated with the configured check passing;
+it is not a guarantee of arbitrary natural-language requirements.
+
+Expand **Working folders** to see the absolute source and storage paths. On a ticket you can
+reveal its working directory. The factory stores `state.json`, planner and conversation logs,
+and retained runs under `<git-common-dir>/pixel-factory/` (normally `.git/pixel-factory/`).
+Each new run contains `t<ticket-number>-<attempt>/` for each engineer's files, `logs/` for process and check
+logs, and `integration/` for merged output. No automatic worktree deletion occurs.
+Copilot itself may retain native session history according to its configuration.
+
 - **One agent, one character** — every Claude Code terminal or active Copilot Chat session gets its own animated character
 - **Live activity tracking** — characters animate based on what the agent is actually doing (writing, reading, running commands)
 - **GitHub Copilot Chat support** — Copilot agent sessions auto-detected and visualized, no configuration needed
-- **Office layout editor** — design your office with floors, walls, and furniture using a built-in editor
-- **Speech bubbles** — visual indicators when an agent is waiting for input or needs permission
+- **Team status** — see who is working, waiting for input or ready for review
 - **Sound notifications** — optional chime when an agent finishes its turn
 - **Sub-agent visualization** — Task tool sub-agents spawn as separate characters linked to their parent
-- **Persistent layouts** — your office design is saved and shared across VS Code windows
-- **External asset directories** — load custom or third-party furniture packs from any folder on your machine
 - **Diverse characters** — 6 diverse characters. These are based on the amazing work of [JIK-A-4, Metro City](https://jik-a-4.itch.io/metrocity-free-topdown-character-pack).
 
 <p align="center">
@@ -74,6 +200,7 @@ Then open the Pixel Agents panel in the Extension Development Host to watch two 
 - VS Code 1.105.0 or later
 - For **Claude Code** agents: [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed and configured
 - For **GitHub Copilot** agents: [GitHub Copilot Chat](https://marketplace.visualstudio.com/items?itemName=GitHub.copilot-chat) extension installed and signed in; use Agent mode so tool calls fire
+- For Team HQ planning and delivery: a trusted Git repository with a commit and an installed, authenticated `copilot` CLI
 - **Platform**: Windows, Linux, and macOS are supported
 
 ## Getting Started
@@ -88,7 +215,9 @@ cd webview-ui && npm install && cd ..
 npm run build
 ```
 
-Then press **F5** in VS Code to launch the Extension Development Host.
+Press **F5** to rebuild and launch the Extension Development Host. Building from source does
+not update the extension in ordinary VS Code windows. For those, use **Extensions: Install
+from VSIX…** with the new package, then **Developer: Reload Window** and **Pixel Agents: Show Panel**.
 
 ### Usage
 
@@ -96,30 +225,10 @@ Then press **F5** in VS Code to launch the Extension Development Host.
 2. **For Claude Code** — click **+ Agent** to spawn a new Claude Code terminal and its character
 3. **For GitHub Copilot** — just start a Copilot Chat conversation in Agent mode; the extension auto-detects active sessions within ~3 seconds and spawns characters automatically
 4. Watch characters react to tool calls in real time
-5. Click a character to select it, then click a seat to reassign it
-6. Click **Layout** to open the office editor and customize your space
+5. Select a teammate for details or a ticket to review changes and checks.
 
-## Layout Editor
-
-The built-in editor lets you design your office:
-
-- **Floor** — Full HSB color control
-- **Walls** — Auto-tiling walls with color customization
-- **Tools** — Select, paint, erase, place, eyedropper, pick
-- **Undo/Redo** — 50 levels with Ctrl+Z / Ctrl+Y
-- **Export/Import** — Share layouts as JSON files via the Settings modal
-
-The grid is expandable up to 64×64 tiles. Click the ghost border outside the current grid to grow it.
-
-### Office Assets
-
-All office assets (furniture, floors, walls) are now **fully open-source** and included in this repository under `webview-ui/public/assets/`. No external purchases or imports are needed — everything works out of the box.
-
-Each furniture item lives in its own folder under `assets/furniture/` with a `manifest.json` that declares its sprites, rotation groups, state groups (on/off), and animation frames. Floor tiles are individual PNGs in `assets/floors/`, and wall tile sets are in `assets/walls/`. This modular structure makes it easy to add, remove, or modify assets without touching any code.
-
-To add a new furniture item, create a folder in `webview-ui/public/assets/furniture/` with your PNG sprite(s) and a `manifest.json`, then rebuild. The asset manager (`scripts/asset-manager.html`) provides a visual editor for creating and editing manifests.
-
-To use furniture from an external directory, open Settings → **Add Asset Directory**. See [docs/external-assets.md](docs/external-assets.md) for the full manifest format and how to use third-party asset packs.
+Session observation does not require a Git repository or the factory CLI. Session discovery depends
+on the supported provider writing local transcripts; use **Settings** to adjust session detection.
 
 Characters are based on the amazing work of [JIK-A-4, Metro City](https://jik-a-4.itch.io/metrocity-free-topdown-character-pack).
 
@@ -133,7 +242,7 @@ Pixel Agents watches Claude Code's JSONL transcript files to track what each age
 
 VS Code Copilot Chat writes JSONL delta-patch session logs to `workspaceStorage/<hash>/chatSessions/<id>.jsonl`. The Copilot adapter (`src/copilotFileWatcher.ts` + `src/copilotTranscriptParser.ts`) scans these files, parses `toolInvocationSerialized` records, and drives the same `AgentState` machine — so Copilot agents animate identically to Claude agents.
 
-The webview runs a lightweight game loop with canvas rendering, BFS pathfinding, and a character state machine (idle → walk → type/read). Everything is pixel-perfect at integer zoom levels.
+Team HQ renders pixel avatars on individual canvases. Busy teammates animate unless reduced motion is enabled.
 
 ## Tech Stack
 
@@ -150,7 +259,7 @@ The webview runs a lightweight game loop with canvas rendering, BFS pathfinding,
 
 If your agent appears stuck on idle or doesn't spawn:
 
-1. **Debug View** — In the Pixel Agents panel, click the gear icon (Settings), then toggle **Debug View**. This shows connection diagnostics per agent: JSONL file status, lines parsed, last data timestamp, and file path. If you see "JSONL not found", the extension can't locate the session file.
+1. **Session detection** — Check **Settings → Watch all sessions** and use **Open sessions folder** to inspect the available transcripts.
 2. **Debug Console** — If you're running from source (Extension Development Host via F5), open VS Code's **View > Debug Console**. Search for `[Pixel Agents]` to see detailed logs: project directory resolution, JSONL polling status, path encoding mismatches, and unrecognized JSONL record types.
 
 ## Where This Is Going

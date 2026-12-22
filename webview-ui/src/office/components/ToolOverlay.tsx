@@ -138,7 +138,14 @@ export function ToolOverlay({
               left: screenX,
               top: screenY - (ch.folderName ? 34 : 28),
               pointerEvents: isSelected ? 'auto' : 'none',
-              opacity: (!isSelected && !isHovered) ? (isPermanentLabel && !alwaysShowOverlay ? 0.65 : (isSub ? 0.5 : 0.75)) : 1,
+              opacity:
+                !isSelected && !isHovered
+                  ? isPermanentLabel && !alwaysShowOverlay
+                    ? 0.65
+                    : isSub
+                      ? 0.5
+                      : 0.75
+                  : 1,
               zIndex: isSelected ? 42 : 41,
             }}
           >
@@ -153,7 +160,7 @@ export function ToolOverlay({
                 <span
                   className="overflow-hidden text-ellipsis block leading-none"
                   style={{
-                    fontSize: isSub ? '20px' : '22px',
+                    fontSize: isSub ? '12px' : '13px',
                     fontStyle: isSub ? 'italic' : undefined,
                   }}
                 >

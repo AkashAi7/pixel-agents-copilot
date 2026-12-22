@@ -138,7 +138,7 @@ export function CreateRoomModal({ onClose }: CreateRoomModalProps) {
                   background: name === t.label ? t.color + '33' : 'transparent',
                   color: 'var(--color-text)',
                   cursor: 'pointer',
-                  fontSize: 11,
+                  fontSize: 12,
                   display: 'flex',
                   alignItems: 'center',
                   gap: 4,

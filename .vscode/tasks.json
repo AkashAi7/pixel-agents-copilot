@@ -3,6 +3,12 @@
 {
 	"version": "2.0.0",
 	"tasks": [
+        {
+            "type": "npm",
+            "script": "compile",
+            "label": "npm: compile",
+            "problemMatcher": "$tsc"
+        },
 		{
             "label": "watch",
             "dependsOn": [
@@ -72,6 +78,18 @@
             "label": "Run CI (act)",
             "type": "shell",
             "command": "act push -j ci --container-architecture linux/amd64",
+            "group": "test",
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Test Agent HQ in VS Code",
+            "type": "npm",
+            "script": "test:agent-hq",
             "group": "test",
             "presentation": {
                 "reveal": "always",

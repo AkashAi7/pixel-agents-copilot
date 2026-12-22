@@ -84,15 +84,15 @@ The project uses a pixel art aesthetic. All overlays should use:
 - Sharp corners (`border-radius: 0`)
 - Solid backgrounds and `2px solid` borders
 - Hard offset shadows (`2px 2px 0px`, no blur) — use `var(--pixel-shadow)`
-- The FS Pixel Sans font (loaded in `index.css`)
+- VS Code's UI font for text (inherited from `index.css`, 13px base). Do not set inline `font-family`; FS Pixel Sans is reserved for small decorative accents via the `font-pixel` class
 
 These conventions are enforced by custom ESLint rules (`eslint-rules/pixel-agents-rules.mjs`):
 
-| Rule               | Scope               | What it checks                                              |
-| ------------------ | ------------------- | ----------------------------------------------------------- |
-| `no-inline-colors` | Extension + Webview | No hex/rgb/rgba/hsl/hsla literals outside `constants.ts`    |
-| `pixel-shadow`     | Webview only        | Box shadows must use `var(--pixel-shadow)` or `2px 2px 0px` |
-| `pixel-font`       | Webview only        | Font family must reference FS Pixel Sans                    |
+| Rule               | Scope               | What it checks                                                                   |
+| ------------------ | ------------------- | -------------------------------------------------------------------------------- |
+| `no-inline-colors` | Extension + Webview | No hex/rgb/rgba/hsl/hsla literals outside `constants.ts`                         |
+| `pixel-shadow`     | Webview only        | Box shadows must use `var(--pixel-shadow)` or `2px 2px 0px`                      |
+| `pixel-font`       | Webview only        | Inline font families must reference FS Pixel Sans; prefer inheriting the UI font |
 
 These rules are set to `error` and will block your PR if violated.
 
@@ -126,7 +126,16 @@ npm run e2e
 
 # Step-by-step debug mode
 npm run e2e:debug
+
+# Full Agent HQ regression: compile, factory tests, browser-preview tests,
+# and the real VS Code smoke test
+npm run test:agent-hq
 ```
+
+The same regression can be started from VS Code with **Terminal → Run Task →
+Test Agent HQ in VS Code**. It launches an isolated test VS Code window and
+never uses the real Claude CLI; the mock terminal is supplied by the existing
+`e2e/helpers/launch.ts` harness.
 
 On the first run, `@vscode/test-electron` will download a stable VS Code release into `.vscode-test/` (≈200 MB). Subsequent runs reuse the cache.
 

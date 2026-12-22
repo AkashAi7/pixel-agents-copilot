@@ -20,8 +20,10 @@ shift
 goto parse_args
 :done_args
 
-REM Use HOME if set (our e2e sets it), fall back to USERPROFILE
-if defined HOME (
+REM Prefer the explicit e2e home because PowerShell profiles can rewrite HOME.
+if defined PIXEL_E2E_HOME (
+  set "MOCK_HOME=%PIXEL_E2E_HOME%"
+) else if defined HOME (
   set "MOCK_HOME=%HOME%"
 ) else (
   set "MOCK_HOME=%USERPROFILE%"
@@ -44,6 +46,6 @@ set "JSONL_FILE=%PROJECT_DIR%\%SESSION_ID%.jsonl"
 echo {"type":"system","subtype":"init","content":"mock-claude-ready"} >> "%JSONL_FILE%"
 
 :stay_alive
-REM Stay alive so the VS Code terminal doesn't immediately close.
-REM Use ping to localhost as a cross-platform sleep (timeout command requires console).
-ping -n 31 127.0.0.1 > nul 2>&1
+REM Consume actual terminal input so tests can verify delivery to this session.
+if not defined MOCK_CLAUDE_LIFETIME_SECONDS set "MOCK_CLAUDE_LIFETIME_SECONDS=30"
+node -e "const fs=require('node:fs'),path=require('node:path'),rl=require('node:readline').createInterface({input:process.stdin});rl.on('line',line=>fs.appendFileSync(path.join(process.env.LOG_DIR,process.env.SESSION_ID+'.stdin'),line+'\n'));setTimeout(()=>process.exit(0),1000*Number(process.env.MOCK_CLAUDE_LIFETIME_SECONDS))"

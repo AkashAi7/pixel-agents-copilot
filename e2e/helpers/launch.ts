@@ -1,5 +1,6 @@
 import { _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
+import { runVSCodeCommand } from '@vscode/test-electron';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -30,7 +31,10 @@ export interface VSCodeSession {
  * Uses an isolated temp HOME and injects the mock `claude` binary at the
  * front of PATH so no real Claude CLI is needed.
  */
-export async function launchVSCode(testTitle: string): Promise<VSCodeSession> {
+export async function launchVSCode(
+  testTitle: string,
+  options: { emptyWindow?: boolean } = {},
+): Promise<VSCodeSession> {
   const vscodePath = fs.readFileSync(VSCODE_PATH_FILE, 'utf8').trim();
 
   // --- Isolated temp directories ---
@@ -111,6 +115,30 @@ export async function launchVSCode(testTitle: string): Promise<VSCodeSession> {
     );
   }
 
+  // Windows terminals may not inherit the HOME override from the Electron
+  // process. Set the canonical Windows home variables and PATH explicitly so
+  // CLI fixtures resolve the same isolated home and executable in every flow.
+  if (process.platform === 'win32') {
+    const userSettingsDir = path.join(userDataDir, 'User');
+    fs.mkdirSync(userSettingsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(userSettingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          'terminal.integrated.env.windows': {
+            PIXEL_E2E_HOME: tmpHome,
+            HOME: tmpHome,
+            USERPROFILE: tmpHome,
+            ...(IS_WINDOWS ? { APPDATA: path.join(tmpHome, 'AppData', 'Roaming') } : {}),
+            PATH: `${mockBinDir};${process.env['PATH'] ?? ''}`,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+  }
+
   const mockLogFile = path.join(tmpHome, '.claude-mock', 'invocations.log');
 
   // --- Video output dir ---
@@ -121,19 +149,26 @@ export async function launchVSCode(testTitle: string): Promise<VSCodeSession> {
   // --- Environment for VS Code process ---
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
+    PIXEL_E2E_HOME: tmpHome,
     HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    ...(IS_WINDOWS ? { APPDATA: path.join(tmpHome, 'AppData', 'Roaming') } : {}),
     // Prepend mock bin so 'claude' resolves to our mock
     PATH: `${mockBinDir}${PATH_SEP}${process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin'}`,
+    // Keep the mock terminal alive while the real VS Code panel is reopened.
+    MOCK_CLAUDE_LIFETIME_SECONDS: '180',
     // Prevent VS Code from trying to talk to real accounts / telemetry
     VSCODE_TELEMETRY_DISABLED: '1',
   };
+  delete env.VSCODE_IPC_HOOK_CLI;
+  delete env.ELECTRON_RUN_AS_NODE;
+  const vsix = process.env.PIXEL_E2E_VSIX;
 
   // --- VS Code launch args ---
   const args = [
-    // Load our extension in dev mode (this overrides the installed version)
-    `--extensionDevelopmentPath=${REPO_ROOT}`,
-    // Disable all other extensions so tests are isolated
-    '--disable-extensions',
+    ...(vsix
+      ? [`--extensions-dir=${path.join(tmpBase, 'extensions')}`]
+      : [`--extensionDevelopmentPath=${REPO_ROOT}`, '--disable-extensions']),
     // Isolated user-data (settings, state, etc.)
     `--user-data-dir=${userDataDir}`,
     // Skip interactive prompts
@@ -151,7 +186,7 @@ export async function launchVSCode(testTitle: string): Promise<VSCodeSession> {
     // display server (equivalent to what --disable-gpu achieves on macOS/Windows).
     ...(process.platform === 'linux' ? ['--ozone-platform=headless'] : []),
     // Open the workspace folder
-    resolvedWorkspaceDir,
+    ...(options.emptyWindow ? ['--new-window'] : [resolvedWorkspaceDir]),
   ];
 
   const cleanup = async (): Promise<void> => {
@@ -182,6 +217,19 @@ export async function launchVSCode(testTitle: string): Promise<VSCodeSession> {
   let app: ElectronApplication | undefined;
 
   try {
+    if (vsix) {
+      fs.copyFileSync(path.resolve(vsix), path.join(tmpBase, 'pixel-agents.vsix'));
+      // Relative CLI args keep spaces in Windows paths out of the installation command.
+      await runVSCodeCommand(
+        [
+          '--user-data-dir=userdata',
+          '--extensions-dir=extensions',
+          '--install-extension',
+          'pixel-agents.vsix',
+        ],
+        { cachePath: path.dirname(VSCODE_PATH_FILE), spawn: { cwd: tmpBase, env } },
+      );
+    }
     // Playwright's video recording freezes VS Code's renderer on Windows,
     // so only enable it on non-Windows platforms.
     const launchOptions: Parameters<typeof electron.launch>[0] = {

@@ -8,7 +8,7 @@
 #      using the same path-hash algorithm as agentManager.ts
 #      (replace every non-[a-zA-Z0-9-] char with '-').
 #   4. Writes a minimal valid JSONL line so the extension file-watcher can proceed.
-#   5. Stays alive for up to 30 s (tests can kill it once assertions pass).
+#   5. Stays alive for MOCK_CLAUDE_LIFETIME_SECONDS (default: 30).
 
 set -euo pipefail
 
@@ -37,11 +37,7 @@ if [ -n "$SESSION_ID" ]; then
   printf '{"type":"system","subtype":"init","content":"mock-claude-ready"}\n' >> "$JSONL_FILE"
 fi
 
-# Stay alive so the VS Code terminal doesn't immediately close.
-sleep 30 &
-SLEEP_PID=$!
-
-# Clean exit on SIGTERM/SIGINT.
-trap 'kill $SLEEP_PID 2>/dev/null; exit 0' SIGTERM SIGINT
-
-wait $SLEEP_PID || true
+deadline=$((SECONDS + ${MOCK_CLAUDE_LIFETIME_SECONDS:-30}))
+while (( SECONDS < deadline )) && IFS= read -r -t "$((deadline - SECONDS))" line; do
+  printf '%s\n' "$line" >> "${LOG_DIR}/${SESSION_ID}.stdin"
+done

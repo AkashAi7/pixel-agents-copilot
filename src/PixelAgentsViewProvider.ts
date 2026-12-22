@@ -19,22 +19,16 @@ import {
   restoreAgents,
   sendCurrentAgentStatuses,
   sendExistingAgents,
-  sendLayout,
 } from './agentManager.js';
 import type { LoadedAssets, LoadedCharacterSprites } from './assetLoader.js';
 import {
   loadCharacterSprites,
-  loadDefaultLayout,
   loadExternalCharacterSprites,
-  loadFloorTiles,
   loadFurnitureAssets,
-  loadWallTiles,
   mergeCharacterSprites,
   mergeLoadedAssets,
   sendAssetsToWebview,
   sendCharacterSpritesToWebview,
-  sendFloorTilesToWebview,
-  sendWallTilesToWebview,
 } from './assetLoader.js';
 import { AuditLogger } from './auditLogger.js';
 import { readConfig, writeConfig } from './configPersistence.js';
@@ -61,14 +55,14 @@ import {
   startCopilotSessionScanning,
 } from './copilotFileWatcher.js';
 import { CustomAgentManager } from './customAgentManager.js';
+import { FactoryController } from './factory/controller.js';
 import {
   dismissedJsonlFiles,
   ensureProjectScan,
   startExternalSessionScanning,
   startStaleExternalAgentCheck,
 } from './fileWatcher.js';
-import type { LayoutWatcher } from './layoutPersistence.js';
-import { readLayoutFromFile, watchLayoutFile, writeLayoutToFile } from './layoutPersistence.js';
+import { readLayoutFromFile, writeLayoutToFile } from './layoutPersistence.js';
 import type { GitHubIssue, RalphStatus } from './ralphWatcher.js';
 import { RalphWatcher } from './ralphWatcher.js';
 import { mergeRooms, setCustomRoomKeywords } from './roomManager.js';
@@ -105,14 +99,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   watchAllSessions = { current: false };
   globalDismissedFiles = new Set<string>();
 
-  // Bundled default layout (loaded from assets/default-layout.json)
-  defaultLayout: Record<string, unknown> | null = null;
-
   // Root path of bundled assets (set once on first load)
   private assetsRoot: string | null = null;
-
-  // Cross-window layout sync
-  layoutWatcher: LayoutWatcher | null = null;
 
   // Pixel Agents Server (hook event reception)
   private pixelAgentsServer: PixelAgentsServer | null = null;
@@ -128,8 +116,12 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   private ralphWatcher: RalphWatcher | null = null;
   private lastRalphIssues: GitHubIssue[] = [];
   private lastRalphStatus: RalphStatus | null = null;
+  private readonly factory: FactoryController;
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    this.factory = new FactoryController(context.workspaceState, (message) => {
+      void this.webview?.postMessage(message);
+    });
     this.initHooks();
   }
 
@@ -211,6 +203,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = getWebviewContent(webviewView.webview, this.extensionUri);
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
+      if (await this.factory.handle(message)) return;
       if (message.type === 'openClaude') {
         // Open a NEW Copilot Chat session (not the existing one).
         // Each new session produces its own JSONL transcript so the file watcher
@@ -277,11 +270,51 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         this.sendSquadNamesToWebview();
       } else if (message.type === 'focusAgent') {
         const agent = this.agents.get(message.id);
-        if (agent) {
-          if (agent.terminalRef) {
-            agent.terminalRef.show();
+        if (agent?.terminalRef) agent.terminalRef.show();
+        else if (agent?.agentSource === 'copilot') {
+          const storage = this.context.storageUri;
+          if (
+            !storage ||
+            path.relative(path.dirname(storage.fsPath), path.dirname(agent.projectDir)) !== ''
+          ) {
+            void vscode.window.showWarningMessage(
+              'Open this session in its original VS Code workspace.',
+            );
+          } else {
+            const resource = vscode.Uri.from({
+              scheme: 'vscode-chat-session',
+              authority: 'local',
+              path: `/${Buffer.from(agent.sessionId).toString('base64url')}`,
+            });
+            try {
+              await vscode.commands.executeCommand('vscode.open', resource);
+            } catch (error) {
+              void vscode.window.showErrorMessage(
+                `Could not open the selected Copilot conversation: ${String(error)}`,
+              );
+            }
           }
-          // External agents (extension panel) have no terminal to focus
+        } else
+          void vscode.window.showWarningMessage(
+            'This session has no attached conversation in this window.',
+          );
+      } else if (message.type === 'messageAgent') {
+        const id = typeof message.id === 'number' ? message.id : Number(message.id);
+        const text = typeof message.text === 'string' ? message.text.trim() : '';
+        const agent = Number.isSafeInteger(id) ? this.agents.get(id) : undefined;
+        if (!agent) {
+          void vscode.window.showErrorMessage('Pixel Agents: that agent is no longer available.');
+        } else if (!text || text.length > 2000) {
+          void vscode.window.showErrorMessage(
+            'Pixel Agents: enter a message between 1 and 2000 characters.',
+          );
+        } else if (agent.terminalRef) {
+          agent.terminalRef.show();
+          agent.terminalRef.sendText(text, true);
+        } else {
+          void vscode.window.showErrorMessage(
+            'Pixel Agents: no writable terminal for this session. Send the message in its original conversation.',
+          );
         }
       } else if (message.type === 'closeAgent') {
         const agent = this.agents.get(message.id);
@@ -320,7 +353,6 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         console.log(`[Pixel Agents] saveAgentSeats:`, JSON.stringify(message.seats));
         this.context.workspaceState.update(WORKSPACE_KEY_AGENT_SEATS, message.seats);
       } else if (message.type === 'saveLayout') {
-        this.layoutWatcher?.markOwnWrite();
         writeLayoutToFile(message.layout as Record<string, unknown>);
       } else if (message.type === 'setSoundEnabled') {
         this.context.globalState.update(GLOBAL_KEY_SOUND_ENABLED, message.enabled);
@@ -448,9 +480,13 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
         if (wsRoot) {
           this.squadManager = new SquadManager(wsRoot);
-          const customRooms = this.context.globalState.get<TeamRoom[]>(GLOBAL_KEY_CUSTOM_ROOMS, []);
-          const rooms = mergeRooms(customRooms);
-          this.squadManager.init(rooms);
+          if (vscode.workspace.isTrusted && this.squadManager.isInitialised()) {
+            const customRooms = this.context.globalState.get<TeamRoom[]>(
+              GLOBAL_KEY_CUSTOM_ROOMS,
+              [],
+            );
+            this.squadManager.init(mergeRooms(customRooms));
+          }
 
           // Init Ralph watcher
           this.ralphWatcher = new RalphWatcher(
@@ -573,83 +609,34 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           );
         }
 
-        // Load furniture assets BEFORE sending layout
+        // Character sprites are optional; session status does not depend on asset loading.
         (async () => {
           try {
-            console.log('[Extension] Loading furniture assets...');
             const extensionPath = this.extensionUri.fsPath;
-            console.log('[Extension] extensionPath:', extensionPath);
-
-            // Check bundled location first: extensionPath/dist/assets/
             const bundledAssetsDir = path.join(extensionPath, 'dist', 'assets');
             let assetsRoot: string | null = null;
             if (fs.existsSync(bundledAssetsDir)) {
-              console.log('[Extension] Found bundled assets at dist/');
               assetsRoot = path.join(extensionPath, 'dist');
             } else if (workspaceRoot) {
-              // Fall back to workspace root (development or external assets)
-              console.log('[Extension] Trying workspace for assets...');
               assetsRoot = workspaceRoot;
             }
 
             if (!assetsRoot) {
-              console.log('[Extension] ⚠️  No assets directory found');
-              if (this.webview) {
-                sendLayout(this.context, this.webview, this.defaultLayout);
-                // Send agent statuses AFTER layoutLoaded so characters exist when messages arrive
-                sendCurrentAgentStatuses(this.agents, this.webview);
-                this.startLayoutWatcher();
-              }
+              console.warn('[Extension] No character assets directory found');
               return;
             }
 
-            console.log('[Extension] Using assetsRoot:', assetsRoot);
             this.assetsRoot = assetsRoot;
-
-            // Load bundled default layout
-            this.defaultLayout = loadDefaultLayout(assetsRoot);
-
-            // Load character sprites (bundled + external)
             const charSprites = await this.loadAllCharacterSprites();
             if (charSprites && this.webview) {
-              console.log(
-                `[Extension] ${charSprites.characters.length} character sprites loaded, sending to webview`,
-              );
               sendCharacterSpritesToWebview(this.webview, charSprites);
             }
-
-            // Load floor tiles
-            const floorTiles = await loadFloorTiles(assetsRoot);
-            if (floorTiles && this.webview) {
-              console.log('[Extension] Floor tiles loaded, sending to webview');
-              sendFloorTilesToWebview(this.webview, floorTiles);
-            }
-
-            // Load wall tiles
-            const wallTiles = await loadWallTiles(assetsRoot);
-            if (wallTiles && this.webview) {
-              console.log('[Extension] Wall tiles loaded, sending to webview');
-              sendWallTilesToWebview(this.webview, wallTiles);
-            }
-
-            const assets = await this.loadAllFurnitureAssets();
-            if (assets && this.webview) {
-              console.log('[Extension] ✅ Assets loaded, sending to webview');
-              sendAssetsToWebview(this.webview, assets);
-            }
           } catch (err) {
-            console.error('[Extension] ❌ Error loading assets:', err);
-          }
-          // Always send saved layout (or null for default)
-          if (this.webview) {
-            console.log('[Extension] Sending saved layout');
-            sendLayout(this.context, this.webview, this.defaultLayout);
-            // Send agent statuses AFTER layoutLoaded so characters exist when messages arrive
-            sendCurrentAgentStatuses(this.agents, this.webview);
-            this.startLayoutWatcher();
+            console.error('[Extension] Error loading character sprites:', err);
           }
         })();
         sendExistingAgents(this.agents, this.context, this.webview);
+        sendCurrentAgentStatuses(this.agents, this.webview);
       } else if (message.type === 'requestDiagnostics') {
         // Send connection diagnostics for all agents to the Debug View
         const diagnostics: Array<Record<string, unknown>> = [];
@@ -740,7 +727,6 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             vscode.window.showErrorMessage('Pixel Agents: Invalid layout file.');
             return;
           }
-          this.layoutWatcher?.markOwnWrite();
           writeLayoutToFile(imported);
           this.webview?.postMessage({ type: 'layoutLoaded', layout: imported });
           vscode.window.showInformationMessage('Pixel Agents: Layout imported successfully.');
@@ -840,7 +826,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         const deep = message.deep === true;
         this.squadNap(deep);
       } else if (message.type === 'ralphStart') {
-        const interval = (message.intervalMinutes as number | undefined) ?? RALPH_DEFAULT_INTERVAL_MINUTES;
+        const interval =
+          (message.intervalMinutes as number | undefined) ?? RALPH_DEFAULT_INTERVAL_MINUTES;
         if (this.ralphWatcher) {
           this.ralphWatcher.setIntervalMinutes(interval);
           this.ralphWatcher.start();
@@ -861,7 +848,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         const issue = message.issue as GitHubIssue;
         const roomId = (message.roomId as string) ?? 'general';
         const task = `Issue #${issue.number}: ${issue.title}\n\n${issue.body ?? ''}`.trim();
-        const agentName = this.squadManager?.assignName(this.nextAgentId.current) ?? `Agent-${this.nextAgentId.current}`;
+        const agentName =
+          this.squadManager?.assignName(this.nextAgentId.current) ??
+          `Agent-${this.nextAgentId.current}`;
 
         // Log dispatch to decisions
         this.squadManager?.appendDecision(
@@ -1023,14 +1012,6 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private startLayoutWatcher(): void {
-    if (this.layoutWatcher) return;
-    this.layoutWatcher = watchLayoutFile((layout) => {
-      console.log('[Pixel Agents] External layout change — pushing to webview');
-      this.webview?.postMessage({ type: 'layoutLoaded', layout });
-    });
-  }
-
   // ── Orchestrator helpers ──────────────────────────────────────────────────
 
   /** Compute per-room agent counts and send rooms list to webview. */
@@ -1105,7 +1086,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   private squadInit(): void {
     const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!wsRoot) {
-      vscode.window.showWarningMessage('Pixel Agents: No workspace folder open. Cannot init Squad.');
+      vscode.window.showWarningMessage(
+        'Pixel Agents: No workspace folder open. Cannot init Squad.',
+      );
       return;
     }
     if (!this.squadManager) {
@@ -1118,7 +1101,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     const activeAgents = Array.from(this.agents.values()).map((a) => ({
       id: a.id,
       roomId: a.roomId,
-      agentType: a.agentType ?? (a.agentSource === 'copilot' ? ('copilot-chat' as const) : ('claude-cli' as const)),
+      agentType:
+        a.agentType ??
+        (a.agentSource === 'copilot' ? ('copilot-chat' as const) : ('claude-cli' as const)),
     }));
     this.squadManager.syncTeam(rooms, activeAgents);
 
@@ -1131,7 +1116,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   /** Run nap and notify webview. */
   private squadNap(deep = false): void {
     if (!this.squadManager) {
-      vscode.window.showWarningMessage('Pixel Agents: Squad not initialised. Run Squad Init first.');
+      vscode.window.showWarningMessage(
+        'Pixel Agents: Squad not initialised. Run Squad Init first.',
+      );
       return;
     }
     const result = this.squadManager.nap(deep);
@@ -1152,7 +1139,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       vscode.window.showInformationMessage('Pixel Agents: Ralph watch stopped.');
     } else {
       this.ralphWatcher.start();
-      vscode.window.showInformationMessage('Pixel Agents: Ralph watch started — polling GitHub Issues.');
+      vscode.window.showInformationMessage(
+        'Pixel Agents: Ralph watch started — polling GitHub Issues.',
+      );
     }
   }
 
@@ -1188,12 +1177,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose() {
+    this.factory.dispose();
     this.pixelAgentsServer?.stop();
     this.pixelAgentsServer = null;
     this.hookEventHandler?.dispose();
     this.hookEventHandler = null;
-    this.layoutWatcher?.dispose();
-    this.layoutWatcher = null;
     for (const id of [...this.agents.keys()]) {
       removeAgent(
         id,

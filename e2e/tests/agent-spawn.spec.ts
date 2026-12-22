@@ -35,6 +35,9 @@ test('clicking + Agent spawns mock claude and creates a JSONL session file', asy
     // 3. Find the webview frame and click + Agent
     const frame = await getPixelAgentsFrame(window);
     await clickAddAgent(frame);
+    await expect(frame.getByRole('heading', { name: 'Spawn Agent', exact: true })).toBeVisible();
+    await frame.getByRole('button', { name: /Claude Code \(CLI\)/ }).click();
+    await frame.getByRole('button', { name: 'Launch Agent' }).click();
 
     // 4. Assert: mock claude was invoked
     //    The mock script writes to $HOME/.claude-mock/invocations.log

@@ -49,20 +49,23 @@
   /* 1px base so Tailwind spacing maps directly to pixels (pixel-art project) */
   --spacing: 1px;
 
+  /* Decorative font: use only for small branded accents, never for body text */
   --font-pixel: 'FS Pixel Sans', sans-serif;
+  --font-ui: var(--vscode-font-family, system-ui, -apple-system, 'Segoe UI', sans-serif);
+  --font-mono: var(--vscode-editor-font-family, Consolas, 'Courier New', monospace);
 
-  /* Text sizes (pixel-art scale, base = 22px) */
+  /* Text sizes aligned with VS Code's UI scale (base = 13px) */
   --text-*: initial;
-  --text-2xs: 16px;
-  --text-xs: 18px;
-  --text-sm: 20px;
-  --text-base: 22px;
-  --text-lg: 26px;
-  --text-xl: 30px;
-  --text-2xl: 36px;
-  --text-3xl: 44px;
-  --text-4xl: 52px;
-  --text-5xl: 64px;
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-lg: 15px;
+  --text-xl: 17px;
+  --text-2xl: 20px;
+  --text-3xl: 24px;
+  --text-4xl: 28px;
+  --text-5xl: 32px;
 
   /* Colors — reference :root vars so VS Code shows swatches */
   --color-bg: var(--color-bg);
@@ -92,11 +95,22 @@
   html,
   body,
   #root {
-    @apply m-0 w-full h-full overflow-hidden font-pixel text-base text-text;
+    @apply m-0 w-full h-full overflow-hidden font-ui text-base text-text;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
   }
 
-  * {
-    @apply font-pixel;
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  code,
+  pre,
+  kbd {
+    @apply font-mono;
   }
 }
 

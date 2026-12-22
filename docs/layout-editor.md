@@ -1,10 +1,7 @@
-# Layout Editor
+# Layout Editor (legacy reference)
 
-The built-in layout editor lets you design your pixel art office with floors, walls, and furniture.
-
-## Opening the Editor
-
-Click the **Layout** button in the bottom toolbar of the Pixel Agents panel. Click it again (or press **Esc**) to close.
+Team HQ no longer includes the layout editor or layout import/export controls.
+The following describes earlier builds and their saved layout format. Existing files are retained.
 
 ---
 

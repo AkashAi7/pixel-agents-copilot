@@ -10,6 +10,7 @@ interface BottomToolbarProps {
   workspaceFolders: WorkspaceFolder[];
   isSquadOpen?: boolean;
   onToggleSquad?: () => void;
+  onOpenTeam?: () => void;
 }
 
 export function BottomToolbar({
@@ -20,14 +21,20 @@ export function BottomToolbar({
   onToggleSettings,
   isSquadOpen,
   onToggleSquad,
+  onOpenTeam,
 }: BottomToolbarProps) {
   return (
-    <div className="absolute bottom-10 left-10 z-20 flex items-center gap-4 pixel-panel p-4">
-      <Button
-        variant="accent"
-        onClick={onOpenClaude}
-        className="bg-accent hover:bg-accent-bright"
-      >
+    <div className="absolute bottom-10 left-10 right-10 z-20 flex flex-wrap items-center gap-4 pixel-panel p-4 w-fit max-w-[calc(100%-20px)]">
+      {onOpenTeam && (
+        <Button
+          variant="accent"
+          onClick={onOpenTeam}
+          title="Back to the team: desks, pipeline, pull requests, decisions"
+        >
+          Team HQ
+        </Button>
+      )}
+      <Button variant="default" onClick={onOpenClaude}>
         + Agent
       </Button>
       <Button

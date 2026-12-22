@@ -1,5 +1,8 @@
 .vscode/**
 .vscode-test/**
+.tsupgrader/**
+.squad/**
+.husky/**
 out/**
 **/node_modules/**
 src/**
@@ -19,3 +22,7 @@ esbuild.js
 **/.vscode-test.*
 CLAUDE.md
 **/*.jsonl
+playwright-report/**
+test-results/**
+e2e/**
+*.vsix
