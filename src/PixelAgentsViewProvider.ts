@@ -6,55 +6,46 @@ import * as vscode from 'vscode';
 import type { HookEvent } from '../server/src/hookEventHandler.js';
 import { HookEventHandler } from '../server/src/hookEventHandler.js';
 import {
+  areHooksInstalled,
   copyHookScript,
   installHooks,
   uninstallHooks,
 } from '../server/src/providers/file/claudeHookInstaller.js';
 import { PixelAgentsServer } from '../server/src/server.js';
+import { ticketsForYou } from '../shared/factory.js';
 import {
   getProjectDirPath,
+  hasExited,
+  isAgentCommand,
+  launchCommandTerminal,
   launchNewTerminal,
   persistAgents,
   removeAgent,
   restoreAgents,
-  sendCurrentAgentStatuses,
-  sendExistingAgents,
+  setLaunchStatus,
 } from './agentManager.js';
-import type { LoadedAssets, LoadedCharacterSprites } from './assetLoader.js';
+import type { LoadedCharacterSprites } from './assetLoader.js';
 import {
   loadCharacterSprites,
   loadExternalCharacterSprites,
-  loadFurnitureAssets,
   mergeCharacterSprites,
-  mergeLoadedAssets,
-  sendAssetsToWebview,
   sendCharacterSpritesToWebview,
 } from './assetLoader.js';
-import { AuditLogger } from './auditLogger.js';
-import { readConfig, writeConfig } from './configPersistence.js';
+import { Attention, notificationLevel, setNotificationLevel } from './attention.js';
+import { readConfig } from './configPersistence.js';
 import {
-  COMMAND_RALPH_TOGGLE,
-  COMMAND_SQUAD_INIT,
-  COMMAND_SQUAD_NAP,
-  DEFAULT_ROOM_COLOR,
-  GLOBAL_KEY_ALWAYS_SHOW_LABELS,
-  GLOBAL_KEY_CUSTOM_ROOMS,
   GLOBAL_KEY_HOOKS_ENABLED,
-  GLOBAL_KEY_HOOKS_INFO_SHOWN,
-  GLOBAL_KEY_LAST_SEEN_VERSION,
   GLOBAL_KEY_SOUND_ENABLED,
   GLOBAL_KEY_WATCH_ALL_SESSIONS,
-  LAYOUT_REVISION_KEY,
-  RALPH_DEFAULT_INTERVAL_MINUTES,
-  WORKSPACE_KEY_AGENT_SEATS,
+  VIEW_ID,
+  WORKSPACE_KEY_AGENTS,
 } from './constants.js';
+import type { CopilotScanner } from './copilotFileWatcher.js';
 import {
   dismissCopilotAgent,
   probeGitHubCopilotChatAPI,
-  setPendingCopilotRoomId,
   startCopilotSessionScanning,
 } from './copilotFileWatcher.js';
-import { CustomAgentManager } from './customAgentManager.js';
 import { FactoryController } from './factory/controller.js';
 import {
   dismissedJsonlFiles,
@@ -62,12 +53,10 @@ import {
   startExternalSessionScanning,
   startStaleExternalAgentCheck,
 } from './fileWatcher.js';
-import { readLayoutFromFile, writeLayoutToFile } from './layoutPersistence.js';
-import type { GitHubIssue, RalphStatus } from './ralphWatcher.js';
-import { RalphWatcher } from './ralphWatcher.js';
-import { mergeRooms, setCustomRoomKeywords } from './roomManager.js';
-import { SquadManager } from './squadManager.js';
-import type { AgentState, TeamRoom } from './types.js';
+import { LiveFeed } from './liveFeed.js';
+import { NoticeClaims } from './noticeClaims.js';
+import { cancelPermissionTimer, cancelWaitingTimer } from './timerManager.js';
+import type { AgentState, PersistedAgent } from './types.js';
 
 export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   nextAgentId = { current: 1 };
@@ -84,7 +73,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   // Copilot Chat session polling timers (separate from Claude Code timers)
   copilotPollingTimers = new Map<number, ReturnType<typeof setInterval>>();
-  copilotScannerCleanup: (() => void) | null = null;
+  copilotScanner: CopilotScanner | null = null;
 
   // /clear detection: project-level scan for new JSONL files
   activeAgentId = { current: null as number | null };
@@ -107,20 +96,55 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   // ServerConfig is not stored as a field; use this.pixelAgentsServer?.getConfig() if needed.
   private hookEventHandler: HookEventHandler | null = null;
 
-  // Orchestrator: room management, audit logging, custom agents
-  private auditLogger: AuditLogger | null = null;
-  private customAgentManager: CustomAgentManager | null = null;
-
-  // Squad: persistent team state, named cast, decisions, Ralph watch
-  private squadManager: SquadManager | null = null;
-  private ralphWatcher: RalphWatcher | null = null;
-  private lastRalphIssues: GitHubIssue[] = [];
-  private lastRalphStatus: RalphStatus | null = null;
   private readonly factory: FactoryController;
 
+  private readonly attention = new Attention(
+    (id) => this.openAgent(id),
+    (id) => this.isWatching(id),
+    (id) => vscode.window.state.focused || !!this.agents.get(id)?.terminalRef,
+    (id, state) => this.claims.claim(`${this.agents.get(id)?.sessionId ?? id}:${state}`),
+  );
+  private readonly claims: NoticeClaims;
+  /** VS Code keeps reporting a terminal as active after the user has moved on to an editor. */
+  private inTerminal = false;
+  /** State of every live session. Watchers report here; the panel only displays it. */
+  private readonly feed = new LiveFeed(
+    (agents) => {
+      this.showBadge(this.attention.update(agents));
+      void this.webview?.postMessage({ type: 'agents', agents });
+    },
+    (transition) => {
+      if (transition.to === 'needs') this.chime('attention');
+      else if (transition.to === 'done') this.chime('done');
+      this.attention.notify(transition, this.feed.agents);
+    },
+  );
+  /** Something the panel should show as soon as it is ready. */
+  private pendingView: { type: 'selectAgent'; id: number } | { type: 'addAgent' } | undefined;
+  private viewReady = false;
+
   constructor(private readonly context: vscode.ExtensionContext) {
+    this.claims = new NoticeClaims(
+      path.join(context.globalStorageUri.fsPath, 'notices'),
+      `${process.pid}`,
+    );
+    this.claims.prune();
+    context.subscriptions.push(
+      vscode.window.onDidChangeActiveTerminal((terminal) => (this.inTerminal = !!terminal)),
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        if (editor) this.inTerminal = false;
+      }),
+      vscode.window.onDidChangeTextEditorSelection(() => (this.inTerminal = false)),
+    );
     this.factory = new FactoryController(context.workspaceState, (message) => {
       void this.webview?.postMessage(message);
+      const { run } = message.state;
+      this.attention.updateTickets(
+        ticketsForYou(run).map((task) => `PIX-${run!.tasks.indexOf(task) + 1} · ${task.title}`),
+        !!this.webviewView?.visible,
+        () => this.showPanel(),
+      );
+      this.showBadge(this.attention.update());
     });
     this.initHooks();
   }
@@ -138,14 +162,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   };
 
   private initHooks(): void {
-    this.auditLogger = new AuditLogger(this.context, () => this.webview);
-    this.customAgentManager = new CustomAgentManager(this.context);
-
     this.hookEventHandler = new HookEventHandler(
       this.agents,
       this.waitingTimers,
       this.permissionTimers,
-      () => this.webview,
+      () => this.feed,
     );
 
     this.pixelAgentsServer = new PixelAgentsServer();
@@ -160,7 +181,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         // It's the foundation for WebSocket transport and health monitoring.
         // Only hook installation/script-copy is gated by the toggle.
         const hooksEnabled = this.context.globalState.get<boolean>(GLOBAL_KEY_HOOKS_ENABLED, true);
-        if (hooksEnabled) {
+        // Someone who does not use Claude Code should not get a ~/.claude folder.
+        if (hooksEnabled && fs.existsSync(path.join(os.homedir(), '.claude'))) {
           installHooks();
           copyHookScript(this.context.extensionPath);
         }
@@ -170,18 +192,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         console.error(`[Pixel Agents] Failed to start server: ${e}`);
       });
 
-    // Register Squad/Ralph VS Code commands
-    this.context.subscriptions.push(
-      vscode.commands.registerCommand(COMMAND_SQUAD_INIT, () => {
-        this.squadInit();
-      }),
-      vscode.commands.registerCommand(COMMAND_SQUAD_NAP, () => {
-        this.squadNap();
-      }),
-      vscode.commands.registerCommand(COMMAND_RALPH_TOGGLE, () => {
-        this.ralphToggle();
-      }),
-    );
+    this.context.subscriptions.push(...this.watchAgentProcesses());
   }
 
   /** Register an agent with the hook event handler for session->agent mapping.
@@ -202,102 +213,21 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = getWebviewContent(webviewView.webview, this.extensionUri);
 
+    this.viewReady = false;
+    this.showBadge(this.attention.update());
+    // VS Code unloads a hidden panel and loads it again without calling this method.
+    webviewView.onDidChangeVisibility(() => {
+      if (!webviewView.visible) this.viewReady = false;
+    });
+    webviewView.onDidDispose(() => {
+      if (this.webviewView === webviewView) this.webviewView = undefined;
+    });
     webviewView.webview.onDidReceiveMessage(async (message) => {
       if (await this.factory.handle(message)) return;
-      if (message.type === 'openClaude') {
-        // Open a NEW Copilot Chat session (not the existing one).
-        // Each new session produces its own JSONL transcript so the file watcher
-        // detects it as an independent agent.
-        const initialTask = (message.initialTask as string | undefined)?.trim();
-        const suggestedRoomId = message.suggestedRoomId as string | undefined;
-        // Store suggested room so the next Copilot session that gets adopted uses it
-        if (suggestedRoomId) {
-          setPendingCopilotRoomId(suggestedRoomId);
-        }
-        try {
-          // workbench.action.chat.new opens a fresh independent Copilot Chat session
-          await vscode.commands.executeCommand('workbench.action.chat.new');
-          if (initialTask) {
-            // Copy the task to clipboard so the user can paste into the new session
-            await vscode.env.clipboard.writeText(initialTask);
-            vscode.window.showInformationMessage(
-              'Pixel Agents: New Copilot Chat opened — task copied to clipboard. Paste it to start.',
-            );
-          }
-        } catch {
-          // Fallback: open/focus existing panel and pre-fill query if possible
-          try {
-            if (initialTask) {
-              await vscode.commands.executeCommand('workbench.action.chat.open', {
-                query: `@agent ${initialTask}`,
-              });
-            } else {
-              await vscode.commands.executeCommand('workbench.action.chat.open');
-            }
-          } catch {
-            vscode.window.showInformationMessage(
-              'Pixel Agents: start a GitHub Copilot Chat session to spawn an agent.',
-            );
-          }
-        }
-      } else if (message.type === 'spawnAgent') {
-        // Spawn a Claude Code terminal agent (from CreateAgentModal "Claude" option).
-        const initialTask = (message.initialTask as string | undefined)?.trim();
-        const roomId = (message.roomId as string | undefined) ?? 'general';
-        const newId = this.nextAgentId.current;
-        // Assign Squad name before the agent is created so charter is ready
-        const agentName = this.squadManager?.assignName(newId) ?? `Agent-${newId}`;
-        this.squadManager?.scaffoldAgent(newId, agentName, 'claude-cli', roomId, initialTask);
-        await launchNewTerminal(
-          this.nextAgentId,
-          this.nextTerminalIndex,
-          this.agents,
-          this.activeAgentId,
-          this.knownJsonlFiles,
-          this.fileWatchers,
-          this.pollingTimers,
-          this.waitingTimers,
-          this.permissionTimers,
-          this.jsonlPollTimers,
-          this.projectScanTimer,
-          this.webview,
-          this.persistAgents,
-          undefined,
-          false,
-          initialTask,
-          roomId,
-        );
-        this.sendSquadNamesToWebview();
+      if (message.type === 'launchAgent') {
+        await this.launchAgent(message);
       } else if (message.type === 'focusAgent') {
-        const agent = this.agents.get(message.id);
-        if (agent?.terminalRef) agent.terminalRef.show();
-        else if (agent?.agentSource === 'copilot') {
-          const storage = this.context.storageUri;
-          if (
-            !storage ||
-            path.relative(path.dirname(storage.fsPath), path.dirname(agent.projectDir)) !== ''
-          ) {
-            void vscode.window.showWarningMessage(
-              'Open this session in its original VS Code workspace.',
-            );
-          } else {
-            const resource = vscode.Uri.from({
-              scheme: 'vscode-chat-session',
-              authority: 'local',
-              path: `/${Buffer.from(agent.sessionId).toString('base64url')}`,
-            });
-            try {
-              await vscode.commands.executeCommand('vscode.open', resource);
-            } catch (error) {
-              void vscode.window.showErrorMessage(
-                `Could not open the selected Copilot conversation: ${String(error)}`,
-              );
-            }
-          }
-        } else
-          void vscode.window.showWarningMessage(
-            'This session has no attached conversation in this window.',
-          );
+        await this.focusAgent(message.id);
       } else if (message.type === 'messageAgent') {
         const id = typeof message.id === 'number' ? message.id : Number(message.id);
         const text = typeof message.text === 'string' ? message.text.trim() : '';
@@ -308,8 +238,26 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           void vscode.window.showErrorMessage(
             'Pixel Agents: enter a message between 1 and 2000 characters.',
           );
+        } else if (agent.terminalRef && hasExited(agent)) {
+          void vscode.window.showWarningMessage(
+            'Pixel Agents: this session has ended, so the message was not sent.',
+          );
         } else if (agent.terminalRef) {
           agent.terminalRef.show();
+          // Without shell integration nothing reports that the agent has exited.
+          const seenWorking = agent.agentType !== 'custom' && agent.linesProcessed > 0;
+          if (!agent.processSeen && !seenWorking) {
+            const answer = await vscode.window.showWarningMessage(
+              'Is the agent still running in this terminal?',
+              {
+                modal: true,
+                detail:
+                  'Pixel Agents cannot tell. If the agent has exited, your message would run as a shell command.',
+              },
+              'Send message',
+            );
+            if (answer !== 'Send message') return;
+          }
           agent.terminalRef.sendText(text, true);
         } else {
           void vscode.window.showErrorMessage(
@@ -320,7 +268,14 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         const agent = this.agents.get(message.id);
         if (agent) {
           if (agent.terminalRef) {
-            agent.terminalRef.dispose();
+            const answer = hasExited(agent)
+              ? 'Close terminal'
+              : await vscode.window.showWarningMessage(
+                  `Close ${agent.label ?? 'this terminal'}?`,
+                  { modal: true, detail: 'This stops the agent running in it.' },
+                  'Close terminal',
+                );
+            if (answer === 'Close terminal') agent.terminalRef.dispose();
           } else if (agent.agentSource === 'copilot') {
             // Copilot agent — use dedicated dismissal so the scanner won't re-adopt it
             dismissCopilotAgent(
@@ -329,7 +284,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
               this.copilotPollingTimers,
               this.waitingTimers,
               this.persistAgents,
-              this.webview,
+              this.feed,
             );
           } else {
             // External Claude Code agent — remove from tracking and dismiss the file
@@ -345,34 +300,31 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
               this.jsonlPollTimers,
               this.persistAgents,
             );
-            webviewView.webview.postMessage({ type: 'agentClosed', id: message.id });
+            this.feed.postMessage({ type: 'agentClosed', id: message.id });
           }
         }
-      } else if (message.type === 'saveAgentSeats') {
-        // Store seat assignments in a separate key (never touched by persistAgents)
-        console.log(`[Pixel Agents] saveAgentSeats:`, JSON.stringify(message.seats));
-        this.context.workspaceState.update(WORKSPACE_KEY_AGENT_SEATS, message.seats);
-      } else if (message.type === 'saveLayout') {
-        writeLayoutToFile(message.layout as Record<string, unknown>);
       } else if (message.type === 'setSoundEnabled') {
         this.context.globalState.update(GLOBAL_KEY_SOUND_ENABLED, message.enabled);
-      } else if (message.type === 'setLastSeenVersion') {
-        this.context.globalState.update(GLOBAL_KEY_LAST_SEEN_VERSION, message.version as string);
-      } else if (message.type === 'setAlwaysShowLabels') {
-        this.context.globalState.update(GLOBAL_KEY_ALWAYS_SHOW_LABELS, message.enabled);
+      } else if (message.type === 'setNotifications') {
+        await setNotificationLevel(message.level);
+      } else if (message.type === 'openFile') {
+        await this.openAgentFile(message.id, message.path);
       } else if (message.type === 'setHooksEnabled') {
         const enabled = message.enabled as boolean;
-        this.context.globalState.update(GLOBAL_KEY_HOOKS_ENABLED, enabled);
         if (enabled) {
           installHooks();
           copyHookScript(this.context.extensionPath);
-          console.log('[Pixel Agents] Hooks enabled by user');
         } else {
           uninstallHooks();
-          console.log('[Pixel Agents] Hooks disabled by user');
         }
-      } else if (message.type === 'setHooksInfoShown') {
-        this.context.globalState.update(GLOBAL_KEY_HOOKS_INFO_SHOWN, true);
+        const installed = areHooksInstalled();
+        await this.context.globalState.update(GLOBAL_KEY_HOOKS_ENABLED, installed);
+        if (installed !== enabled) {
+          this.webview?.postMessage({ type: 'settingsLoaded', hooksEnabled: installed });
+          void vscode.window.showErrorMessage(
+            `Pixel Agents: could not ${enabled ? 'add' : 'remove'} the hooks in ~/.claude/settings.json.`,
+          );
+        }
       } else if (message.type === 'setWatchAllSessions') {
         const enabled = message.enabled as boolean;
         this.context.globalState.update(GLOBAL_KEY_WATCH_ALL_SESSIONS, enabled);
@@ -392,7 +344,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           }
           const toRemove: number[] = [];
           for (const [id, agent] of this.agents) {
-            if (agent.isExternal && !workspaceDirs.has(agent.projectDir)) {
+            if (
+              agent.isExternal &&
+              agent.agentSource !== 'copilot' &&
+              !workspaceDirs.has(agent.projectDir)
+            ) {
               toRemove.push(id);
             }
           }
@@ -413,565 +369,437 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
               this.jsonlPollTimers,
               this.persistAgents,
             );
-            this.webview?.postMessage({ type: 'agentClosed', id });
+            this.feed.postMessage({ type: 'agentClosed', id });
           }
         }
+        this.copilotScanner?.rescan();
       } else if (message.type === 'webviewReady') {
-        restoreAgents(
-          this.context,
-          this.nextAgentId,
-          this.nextTerminalIndex,
-          this.agents,
-          this.knownJsonlFiles,
-          this.fileWatchers,
-          this.pollingTimers,
-          this.waitingTimers,
-          this.permissionTimers,
-          this.jsonlPollTimers,
-          this.projectScanTimer,
-          this.activeAgentId,
-          this.webview,
-          this.persistAgents,
-        );
-        // Register all restored agents with hook handler
-        for (const agent of this.agents.values()) {
-          this.registerAgentHook(agent);
-        }
-        // Send persisted settings to webview
-        const soundEnabled = this.context.globalState.get<boolean>(GLOBAL_KEY_SOUND_ENABLED, true);
-        const lastSeenVersion = this.context.globalState.get<string>(
-          GLOBAL_KEY_LAST_SEEN_VERSION,
-          '',
-        );
-        const extensionVersion =
-          (this.context.extension.packageJSON as { version?: string }).version ?? '';
-        const watchAllSessions = this.context.globalState.get<boolean>(
-          GLOBAL_KEY_WATCH_ALL_SESSIONS,
-          false,
-        );
-        const alwaysShowLabels = this.context.globalState.get<boolean>(
-          GLOBAL_KEY_ALWAYS_SHOW_LABELS,
-          false,
-        );
-        this.watchAllSessions.current = watchAllSessions;
-        const hooksEnabled = this.context.globalState.get<boolean>(GLOBAL_KEY_HOOKS_ENABLED, true);
-        const hooksInfoShown = this.context.globalState.get<boolean>(
-          GLOBAL_KEY_HOOKS_INFO_SHOWN,
-          false,
-        );
-        const config = readConfig();
         this.webview?.postMessage({
           type: 'settingsLoaded',
-          soundEnabled,
-          lastSeenVersion,
-          extensionVersion,
-          watchAllSessions,
-          alwaysShowLabels,
-          hooksEnabled,
-          hooksInfoShown,
-          externalAssetDirectories: config.externalAssetDirectories,
+          soundEnabled: this.context.globalState.get<boolean>(GLOBAL_KEY_SOUND_ENABLED, true),
+          watchAllSessions: this.watchAllSessions.current,
+          hooksEnabled: this.context.globalState.get<boolean>(GLOBAL_KEY_HOOKS_ENABLED, true),
+          notifications: notificationLevel(),
         });
-
-        // Send orchestrator: rooms + custom agents
-        this.sendRoomsToWebview();
-        this.sendCustomAgentsToWebview();
-
-        // ── Squad initialisation ─────────────────────────────────────────────
-        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        if (wsRoot) {
-          this.squadManager = new SquadManager(wsRoot);
-          if (vscode.workspace.isTrusted && this.squadManager.isInitialised()) {
-            const customRooms = this.context.globalState.get<TeamRoom[]>(
-              GLOBAL_KEY_CUSTOM_ROOMS,
-              [],
-            );
-            this.squadManager.init(mergeRooms(customRooms));
-          }
-
-          // Init Ralph watcher
-          this.ralphWatcher = new RalphWatcher(
-            RALPH_DEFAULT_INTERVAL_MINUTES,
-            (issues) => {
-              this.lastRalphIssues = issues;
-              this.webview?.postMessage({ type: 'ralphIssues', issues });
-            },
-            (status) => {
-              this.lastRalphStatus = status;
-              this.webview?.postMessage({ type: 'ralphStatus', status });
-            },
-          );
-
-          // Send squad state to webview
-          this.sendSquadStateToWebview();
-        }
-
-        // Send workspace folders to webview (only when multi-root)
-        const wsFolders = vscode.workspace.workspaceFolders;
-        if (wsFolders && wsFolders.length > 1) {
-          this.webview?.postMessage({
-            type: 'workspaceFolders',
-            folders: wsFolders.map((f) => ({ name: f.name, path: f.uri.fsPath })),
-          });
-        }
-
-        // Ensure project scan runs even with no restored agents (to adopt external terminals)
-        const projectDir = getProjectDirPath();
-        const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        console.log(`[Pixel Agents] Platform: ${process.platform}, arch: ${process.arch}`);
-        console.log('[Extension] workspaceRoot:', workspaceRoot);
-        console.log('[Extension] projectDir:', projectDir);
-        ensureProjectScan(
-          projectDir,
-          this.knownJsonlFiles,
-          this.projectScanTimer,
-          this.activeAgentId,
-          this.nextAgentId,
-          this.agents,
-          this.fileWatchers,
-          this.pollingTimers,
-          this.waitingTimers,
-          this.permissionTimers,
-          this.webview,
-          this.persistAgents,
-          (agent) => this.registerAgentHook(agent),
-        );
-
-        // Start external session scanning (detects VS Code extension panel sessions)
-        if (!this.externalScanTimer) {
-          this.externalScanTimer = startExternalSessionScanning(
-            projectDir,
-            this.knownJsonlFiles,
-            this.nextAgentId,
-            this.agents,
-            this.fileWatchers,
-            this.pollingTimers,
-            this.waitingTimers,
-            this.permissionTimers,
-            this.jsonlPollTimers,
-            this.webview,
-            this.persistAgents,
-            this.watchAllSessions,
-          );
-
-          // In multi-root workspaces, also scan project dirs for all other folders
-          // so agents running in any workspace folder are discovered
-          if (wsFolders && wsFolders.length > 1) {
-            for (const folder of wsFolders) {
-              const folderProjectDir = getProjectDirPath(folder.uri.fsPath);
-              if (folderProjectDir && folderProjectDir !== projectDir) {
-                console.log(
-                  `[Pixel Agents] Registering additional project dir: ${folderProjectDir}`,
-                );
-                ensureProjectScan(
-                  folderProjectDir,
-                  this.knownJsonlFiles,
-                  this.projectScanTimer,
-                  this.activeAgentId,
-                  this.nextAgentId,
-                  this.agents,
-                  this.fileWatchers,
-                  this.pollingTimers,
-                  this.waitingTimers,
-                  this.permissionTimers,
-                  this.webview,
-                  this.persistAgents,
-                );
-              }
-            }
-          }
-        }
-        if (!this.staleCheckTimer) {
-          this.staleCheckTimer = startStaleExternalAgentCheck(
-            this.agents,
-            this.knownJsonlFiles,
-            this.fileWatchers,
-            this.pollingTimers,
-            this.waitingTimers,
-            this.permissionTimers,
-            this.jsonlPollTimers,
-            this.webview,
-            this.persistAgents,
-          );
-        }
-
-        // Probe GitHub.copilot-chat extension API (one-time, logs exported API surface)
-        void probeGitHubCopilotChatAPI();
-
-        // Start Copilot Chat session scanning (auto-discovers active chat sessions)
-        if (!this.copilotScannerCleanup) {
-          this.copilotScannerCleanup = startCopilotSessionScanning(
-            this.nextAgentId,
-            this.agents,
-            this.copilotPollingTimers,
-            this.waitingTimers,
-            this.webview,
-            this.persistAgents,
-          );
-        }
-
-        // Character sprites are optional; session status does not depend on asset loading.
-        (async () => {
-          try {
-            const extensionPath = this.extensionUri.fsPath;
-            const bundledAssetsDir = path.join(extensionPath, 'dist', 'assets');
-            let assetsRoot: string | null = null;
-            if (fs.existsSync(bundledAssetsDir)) {
-              assetsRoot = path.join(extensionPath, 'dist');
-            } else if (workspaceRoot) {
-              assetsRoot = workspaceRoot;
-            }
-
-            if (!assetsRoot) {
-              console.warn('[Extension] No character assets directory found');
-              return;
-            }
-
-            this.assetsRoot = assetsRoot;
-            const charSprites = await this.loadAllCharacterSprites();
-            if (charSprites && this.webview) {
-              sendCharacterSpritesToWebview(this.webview, charSprites);
-            }
-          } catch (err) {
-            console.error('[Extension] Error loading character sprites:', err);
-          }
-        })();
-        sendExistingAgents(this.agents, this.context, this.webview);
-        sendCurrentAgentStatuses(this.agents, this.webview);
-      } else if (message.type === 'requestDiagnostics') {
-        // Send connection diagnostics for all agents to the Debug View
-        const diagnostics: Array<Record<string, unknown>> = [];
-        for (const [, agent] of this.agents) {
-          let jsonlExists = false;
-          let fileSize = 0;
-          try {
-            const stat = fs.statSync(agent.jsonlFile);
-            jsonlExists = true;
-            fileSize = stat.size;
-          } catch {
-            /* file doesn't exist */
-          }
-          diagnostics.push({
-            id: agent.id,
-            projectDir: agent.projectDir,
-            projectDirExists: fs.existsSync(agent.projectDir),
-            jsonlFile: agent.jsonlFile,
-            jsonlExists,
-            fileSize,
-            fileOffset: agent.fileOffset,
-            lastDataAt: agent.lastDataAt,
-            linesProcessed: agent.linesProcessed,
-          });
-        }
-        this.webview?.postMessage({ type: 'agentDiagnostics', agents: diagnostics });
+        this.webview?.postMessage({ type: 'agents', agents: this.feed.agents });
+        this.viewReady = true;
+        this.showPending();
+        void this.sendCharacters();
       } else if (message.type === 'openSessionsFolder') {
-        const projectDir = getProjectDirPath();
-        if (projectDir && fs.existsSync(projectDir)) {
-          vscode.env.openExternal(vscode.Uri.file(projectDir));
-        }
-      } else if (message.type === 'exportLayout') {
-        const layout = readLayoutFromFile();
-        if (!layout) {
-          vscode.window.showWarningMessage('Pixel Agents: No saved layout to export.');
-          return;
-        }
-        const uri = await vscode.window.showSaveDialog({
-          filters: { 'JSON Files': ['json'] },
-          defaultUri: vscode.Uri.file(path.join(os.homedir(), 'pixel-agents-layout.json')),
-        });
-        if (uri) {
-          fs.writeFileSync(uri.fsPath, JSON.stringify(layout, null, 2), 'utf-8');
-          vscode.window.showInformationMessage('Pixel Agents: Layout exported successfully.');
-        }
-      } else if (message.type === 'addExternalAssetDirectory') {
-        const uris = await vscode.window.showOpenDialog({
-          canSelectFolders: true,
-          canSelectFiles: false,
-          canSelectMany: false,
-          openLabel: 'Select Asset Directory',
-        });
-        if (!uris || uris.length === 0) return;
-        const newPath = uris[0].fsPath;
-        const cfg = readConfig();
-        if (!cfg.externalAssetDirectories.includes(newPath)) {
-          cfg.externalAssetDirectories.push(newPath);
-          writeConfig(cfg);
-        }
-        await this.reloadAndSendCharacters();
-        await this.reloadAndSendFurniture();
-        this.webview?.postMessage({
-          type: 'externalAssetDirectoriesUpdated',
-          dirs: cfg.externalAssetDirectories,
-        });
-      } else if (message.type === 'removeExternalAssetDirectory') {
-        const cfg = readConfig();
-        cfg.externalAssetDirectories = cfg.externalAssetDirectories.filter(
-          (d) => d !== (message.path as string),
-        );
-        writeConfig(cfg);
-        await this.reloadAndSendCharacters();
-        await this.reloadAndSendFurniture();
-        this.webview?.postMessage({
-          type: 'externalAssetDirectoriesUpdated',
-          dirs: cfg.externalAssetDirectories,
-        });
-      } else if (message.type === 'importLayout') {
-        const uris = await vscode.window.showOpenDialog({
-          filters: { 'JSON Files': ['json'] },
-          canSelectMany: false,
-        });
-        if (!uris || uris.length === 0) return;
-        try {
-          const raw = fs.readFileSync(uris[0].fsPath, 'utf-8');
-          const imported = JSON.parse(raw) as Record<string, unknown>;
-          if (imported.version !== 1 || !Array.isArray(imported.tiles)) {
-            vscode.window.showErrorMessage('Pixel Agents: Invalid layout file.');
-            return;
-          }
-          writeLayoutToFile(imported);
-          this.webview?.postMessage({ type: 'layoutLoaded', layout: imported });
-          vscode.window.showInformationMessage('Pixel Agents: Layout imported successfully.');
-        } catch {
-          vscode.window.showErrorMessage('Pixel Agents: Failed to read or parse layout file.');
-        }
-        // ── Orchestrator messages ──────────────────────────────────────────────
-      } else if (message.type === 'requestRooms') {
-        this.sendRoomsToWebview();
-      } else if (message.type === 'requestAudit') {
-        this.auditLogger?.sendRoomAudit(message.roomId as string);
-      } else if (message.type === 'requestCustomAgents') {
-        this.sendCustomAgentsToWebview();
-      } else if (message.type === 'createCustomAgent') {
-        const cfg = this.customAgentManager?.create(
-          message.name as string,
-          message.roomId as string,
-          message.command as string,
-          message.args as string[] | undefined,
-          message.color as string | undefined,
-          message.description as string | undefined,
-        );
-        if (cfg) {
-          this.sendCustomAgentsToWebview();
-        }
-      } else if (message.type === 'updateCustomAgent') {
-        this.customAgentManager?.update(message.id as string, {
-          name: message.name as string | undefined,
-          roomId: message.roomId as string | undefined,
-          command: message.command as string | undefined,
-          color: message.color as string | undefined,
-          description: message.description as string | undefined,
-        });
-        this.sendCustomAgentsToWebview();
-      } else if (message.type === 'deleteCustomAgent') {
-        this.customAgentManager?.delete(message.id as string);
-        this.sendCustomAgentsToWebview();
-      } else if (message.type === 'launchCustomAgent') {
-        this.customAgentManager?.launch(message.id as string);
-      } else if (message.type === 'createCustomRoom') {
-        const customRooms = this.context.globalState.get<TeamRoom[]>(GLOBAL_KEY_CUSTOM_ROOMS, []);
-        const roomId = `room-${Date.now()}`;
-        const newRoom: TeamRoom = {
-          id: roomId,
-          name: message.name as string,
-          color: (message.color as string | undefined) ?? DEFAULT_ROOM_COLOR,
-          icon: (message.icon as string | undefined) ?? '🏠',
-          description: (message.description as string | undefined) ?? '',
-          isBuiltIn: false,
-          createdAt: Date.now(),
-        };
-        customRooms.push(newRoom);
-        void this.context.globalState.update(GLOBAL_KEY_CUSTOM_ROOMS, customRooms);
-        // Register keywords for auto-assignment
-        const keywords = message.keywords as string[] | undefined;
-        if (keywords && keywords.length > 0) {
-          setCustomRoomKeywords(roomId, keywords);
-          // Persist keywords alongside room list (stored in separate key)
-          const allKeywords = this.context.globalState.get<Record<string, string[]>>(
-            'customRoomKeywords',
-            {},
-          );
-          allKeywords[roomId] = keywords;
-          void this.context.globalState.update('customRoomKeywords', allKeywords);
-        }
-        this.sendRoomsToWebview();
-      } else if (message.type === 'deleteCustomRoom') {
-        const deletedRoomId = message.roomId as string;
-        const customRooms = this.context.globalState
-          .get<TeamRoom[]>(GLOBAL_KEY_CUSTOM_ROOMS, [])
-          .filter((r) => r.id !== deletedRoomId);
-        void this.context.globalState.update(GLOBAL_KEY_CUSTOM_ROOMS, customRooms);
-        // Remove persisted keywords for the deleted room
-        const allKeywords = this.context.globalState.get<Record<string, string[]>>(
-          'customRoomKeywords',
-          {},
-        );
-        delete allKeywords[deletedRoomId];
-        void this.context.globalState.update('customRoomKeywords', allKeywords);
-        setCustomRoomKeywords(deletedRoomId, []);
-        this.sendRoomsToWebview();
-      } else if (message.type === 'setAgentRoom') {
-        const agent = this.agents.get(message.agentId as number);
-        if (agent) {
-          agent.roomId = message.roomId as string;
-          this.persistAgents();
-          // Broadcast updated room assignments
-          this.sendAgentRoomsToWebview();
-        }
-      } else if (message.type === 'clearRoomAudit') {
-        this.auditLogger?.clearRoom(message.roomId as string);
-
-        // ── Squad / Ralph messages ─────────────────────────────────────────────
-      } else if (message.type === 'squadInit') {
-        this.squadInit();
-      } else if (message.type === 'squadNap') {
-        const deep = message.deep === true;
-        this.squadNap(deep);
-      } else if (message.type === 'ralphStart') {
-        const interval =
-          (message.intervalMinutes as number | undefined) ?? RALPH_DEFAULT_INTERVAL_MINUTES;
-        if (this.ralphWatcher) {
-          this.ralphWatcher.setIntervalMinutes(interval);
-          this.ralphWatcher.start();
-        }
-      } else if (message.type === 'ralphStop') {
-        this.ralphWatcher?.stop();
-      } else if (message.type === 'ralphPollNow') {
-        void this.ralphWatcher?.pollNow();
-      } else if (message.type === 'requestSquadState') {
-        this.sendSquadStateToWebview();
-      } else if (message.type === 'requestRalphIssues') {
-        this.webview?.postMessage({ type: 'ralphIssues', issues: this.lastRalphIssues });
-        if (this.lastRalphStatus) {
-          this.webview?.postMessage({ type: 'ralphStatus', status: this.lastRalphStatus });
-        }
-      } else if (message.type === 'dispatchIssueToRoom') {
-        // Dispatch a GitHub issue as a task to a Copilot Chat agent in the given room
-        const issue = message.issue as GitHubIssue;
-        const roomId = (message.roomId as string) ?? 'general';
-        const task = `Issue #${issue.number}: ${issue.title}\n\n${issue.body ?? ''}`.trim();
-        const agentName =
-          this.squadManager?.assignName(this.nextAgentId.current) ??
-          `Agent-${this.nextAgentId.current}`;
-
-        // Log dispatch to decisions
-        this.squadManager?.appendDecision(
-          this.nextAgentId.current,
-          roomId,
-          `Dispatching Issue #${issue.number} ("${issue.title}") to room \`${roomId}\`.`,
-        );
-
-        // Open a Copilot Chat session with the task
-        setPendingCopilotRoomId(roomId);
-        try {
-          await vscode.commands.executeCommand('workbench.action.chat.new');
-          await vscode.env.clipboard.writeText(
-            `@agent ${task} (assigned to ${agentName} in ${roomId})`,
-          );
-          vscode.window.showInformationMessage(
-            `Pixel Agents: Issue #${issue.number} dispatched to ${agentName} — task copied to clipboard. Paste in the new chat.`,
-          );
-        } catch {
-          vscode.window.showWarningMessage(
-            `Pixel Agents: Could not open Copilot Chat. Copy this task manually: ${task}`,
-          );
-        }
-      } else if (message.type === 'openIssueUrl') {
-        const url = message.url as string;
-        if (url.startsWith('https://github.com/')) {
-          await vscode.env.openExternal(vscode.Uri.parse(url));
-        }
-      } else if (message.type === 'squadAppendDecision') {
-        const agentId = message.agentId as number;
-        const roomId = (message.roomId as string) ?? 'general';
-        const decision = message.decision as string;
-        this.squadManager?.appendDecision(agentId, roomId, decision);
-        this.sendSquadStateToWebview();
-      }
-    });
-
-    vscode.window.onDidChangeActiveTerminal((terminal) => {
-      this.activeAgentId.current = null;
-      if (!terminal) return;
-      for (const [id, agent] of this.agents) {
-        if (agent.terminalRef && agent.terminalRef === terminal) {
-          this.activeAgentId.current = id;
-          webviewView.webview.postMessage({ type: 'agentSelected', id });
-          break;
-        }
-      }
-    });
-
-    vscode.window.onDidCloseTerminal((closed) => {
-      for (const [id, agent] of this.agents) {
-        if (agent.terminalRef && agent.terminalRef === closed) {
-          if (this.activeAgentId.current === id) {
-            this.activeAgentId.current = null;
-          }
-          // Dismiss JSONL so external scanner doesn't re-adopt it
-          dismissedJsonlFiles.set(agent.jsonlFile, Date.now());
-          this.unregisterAgentHook(agent);
-          removeAgent(
-            id,
-            this.agents,
-            this.fileWatchers,
-            this.pollingTimers,
-            this.waitingTimers,
-            this.permissionTimers,
-            this.jsonlPollTimers,
-            this.persistAgents,
-          );
-          webviewView.webview.postMessage({ type: 'agentClosed', id });
-        }
+        await this.openSessionsFolder();
       }
     });
   }
 
-  /** Export current saved layout as a versioned default-layout-{N}.json (dev utility) */
-  exportDefaultLayout(): void {
-    const layout = readLayoutFromFile();
-    if (!layout) {
-      vscode.window.showWarningMessage('Pixel Agents: No saved layout found.');
-      return;
-    }
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!workspaceRoot) {
-      vscode.window.showErrorMessage('Pixel Agents: No workspace folder found.');
-      return;
-    }
-    const assetsDir = path.join(workspaceRoot, 'webview-ui', 'public', 'assets');
+  /** Starts following sessions. Runs once per window, before and regardless of the panel. */
+  startMonitoring(): void {
+    this.watchAllSessions.current = this.context.globalState.get<boolean>(
+      GLOBAL_KEY_WATCH_ALL_SESSIONS,
+      false,
+    );
+    this.context.subscriptions.push(
+      vscode.window.onDidChangeActiveTerminal((terminal) => {
+        this.activeAgentId.current = null;
+        if (!terminal) return;
+        for (const [id, agent] of this.agents) {
+          if (agent.terminalRef && agent.terminalRef === terminal) {
+            this.activeAgentId.current = id;
+            break;
+          }
+        }
+      }),
+      vscode.window.onDidCloseTerminal((closed) => {
+        for (const [id, agent] of this.agents) {
+          if (agent.terminalRef && agent.terminalRef === closed) {
+            if (this.activeAgentId.current === id) {
+              this.activeAgentId.current = null;
+            }
+            // Dismiss JSONL so external scanner doesn't re-adopt it
+            dismissedJsonlFiles.set(agent.jsonlFile, Date.now());
+            this.unregisterAgentHook(agent);
+            removeAgent(
+              id,
+              this.agents,
+              this.fileWatchers,
+              this.pollingTimers,
+              this.waitingTimers,
+              this.permissionTimers,
+              this.jsonlPollTimers,
+              this.persistAgents,
+            );
+            this.feed.postMessage({ type: 'agentClosed', id });
+          }
+        }
+      }),
+    );
 
-    // Find the next revision number
-    let maxRevision = 0;
-    if (fs.existsSync(assetsDir)) {
-      for (const file of fs.readdirSync(assetsDir)) {
-        const match = /^default-layout-(\d+)\.json$/.exec(file);
-        if (match) {
-          maxRevision = Math.max(maxRevision, parseInt(match[1], 10));
+    let waiting = this.restore(
+      this.context.workspaceState.get<PersistedAgent[]>(WORKSPACE_KEY_AGENTS, []),
+    );
+    if (waiting.length) {
+      // VS Code brings terminals back one by one after a reload.
+      const reopened = vscode.window.onDidOpenTerminal(() => {
+        waiting = this.restore(waiting);
+      });
+      this.context.subscriptions.push(reopened);
+      setTimeout(() => reopened.dispose(), 60_000);
+    }
+
+    const wsFolders = vscode.workspace.workspaceFolders;
+    // Ensure project scan runs even with no restored agents (to adopt external terminals)
+    const projectDir = getProjectDirPath();
+    console.log(`[Pixel Agents] Platform: ${process.platform}, arch: ${process.arch}`);
+    console.log('[Extension] projectDir:', projectDir);
+    ensureProjectScan(
+      projectDir,
+      this.knownJsonlFiles,
+      this.projectScanTimer,
+      this.activeAgentId,
+      this.nextAgentId,
+      this.agents,
+      this.fileWatchers,
+      this.pollingTimers,
+      this.waitingTimers,
+      this.permissionTimers,
+      this.feed,
+      this.persistAgents,
+      (agent) => this.registerAgentHook(agent),
+    );
+
+    // Start external session scanning (detects VS Code extension panel sessions)
+    if (!this.externalScanTimer) {
+      this.externalScanTimer = startExternalSessionScanning(
+        projectDir,
+        this.knownJsonlFiles,
+        this.nextAgentId,
+        this.agents,
+        this.fileWatchers,
+        this.pollingTimers,
+        this.waitingTimers,
+        this.permissionTimers,
+        this.jsonlPollTimers,
+        this.feed,
+        this.persistAgents,
+        this.watchAllSessions,
+      );
+
+      // In multi-root workspaces, also scan project dirs for all other folders
+      // so agents running in any workspace folder are discovered
+      if (wsFolders && wsFolders.length > 1) {
+        for (const folder of wsFolders) {
+          const folderProjectDir = getProjectDirPath(folder.uri.fsPath);
+          if (folderProjectDir && folderProjectDir !== projectDir) {
+            console.log(`[Pixel Agents] Registering additional project dir: ${folderProjectDir}`);
+            ensureProjectScan(
+              folderProjectDir,
+              this.knownJsonlFiles,
+              this.projectScanTimer,
+              this.activeAgentId,
+              this.nextAgentId,
+              this.agents,
+              this.fileWatchers,
+              this.pollingTimers,
+              this.waitingTimers,
+              this.permissionTimers,
+              this.feed,
+              this.persistAgents,
+            );
+          }
         }
       }
     }
-    const nextRevision = maxRevision + 1;
-    layout[LAYOUT_REVISION_KEY] = nextRevision;
+    if (!this.staleCheckTimer) {
+      this.staleCheckTimer = startStaleExternalAgentCheck(
+        this.agents,
+        this.knownJsonlFiles,
+        this.fileWatchers,
+        this.pollingTimers,
+        this.waitingTimers,
+        this.permissionTimers,
+        this.jsonlPollTimers,
+        this.feed,
+        this.persistAgents,
+      );
+    }
 
-    const targetPath = path.join(assetsDir, `default-layout-${nextRevision}.json`);
-    const json = JSON.stringify(layout, null, 2);
-    fs.writeFileSync(targetPath, json, 'utf-8');
-    vscode.window.showInformationMessage(
-      `Pixel Agents: Default layout exported as revision ${nextRevision} to ${targetPath}`,
+    // Probe GitHub.copilot-chat extension API (one-time, logs exported API surface)
+    void probeGitHubCopilotChatAPI();
+
+    // Start Copilot Chat session scanning (auto-discovers active chat sessions)
+    if (!this.copilotScanner) {
+      this.copilotScanner = startCopilotSessionScanning(
+        this.copilotSessionDir,
+        this.watchAllSessions,
+        this.nextAgentId,
+        this.agents,
+        this.copilotPollingTimers,
+        this.waitingTimers,
+        this.feed,
+        this.persistAgents,
+      );
+    }
+  }
+
+  private restore(persisted: PersistedAgent[]): PersistedAgent[] {
+    const missing = restoreAgents(
+      persisted,
+      this.nextAgentId,
+      this.nextTerminalIndex,
+      this.agents,
+      this.knownJsonlFiles,
+      this.fileWatchers,
+      this.pollingTimers,
+      this.waitingTimers,
+      this.permissionTimers,
+      this.jsonlPollTimers,
+      this.projectScanTimer,
+      this.activeAgentId,
+      this.feed,
+      this.persistAgents,
+    );
+    for (const agent of this.agents.values()) this.registerAgentHook(agent);
+    return missing;
+  }
+
+  private async sendCharacters(): Promise<void> {
+    try {
+      const root = path.join(this.extensionUri.fsPath, 'dist');
+      this.assetsRoot = root;
+      const sprites = await this.loadAllCharacterSprites();
+      if (sprites && this.webview) sendCharacterSpritesToWebview(this.webview, sprites);
+    } catch (error) {
+      // Sprites are decoration; nothing else depends on them.
+      console.error('[Pixel Agents] Could not load character sprites:', error);
+    }
+  }
+
+  private chime(kind: 'attention' | 'done'): void {
+    void this.webview?.postMessage({ type: 'chime', kind });
+  }
+
+  /** The user can already see this agent, so a notification would only repeat it. */
+  private isWatching(id: number): boolean {
+    if (!vscode.window.state.focused) return false;
+    const terminal = this.agents.get(id)?.terminalRef;
+    return (
+      !!this.webviewView?.visible ||
+      (this.inTerminal && !!terminal && vscode.window.activeTerminal === terminal)
     );
   }
 
-  private async loadAllFurnitureAssets(): Promise<LoadedAssets | null> {
-    if (!this.assetsRoot) return null;
-    let assets = await loadFurnitureAssets(this.assetsRoot);
-    const config = readConfig();
-    for (const extraDir of config.externalAssetDirectories) {
-      console.log('[Extension] Loading external assets from:', extraDir);
-      const extra = await loadFurnitureAssets(extraDir);
-      if (extra) {
-        assets = assets ? mergeLoadedAssets(assets, extra) : extra;
-      }
+  private async show(view: NonNullable<typeof this.pendingView>): Promise<void> {
+    this.pendingView = view;
+    await this.showPanel();
+    this.showPending();
+  }
+
+  private showPending(): void {
+    if (!this.viewReady || !this.pendingView) return;
+    void this.webview?.postMessage(this.pendingView);
+    this.pendingView = undefined;
+  }
+
+  showAddAgent(): Promise<void> {
+    return this.show({ type: 'addAgent' });
+  }
+
+  pickAgent(): Promise<void> {
+    return this.attention.pick(this.feed.agents, () => this.showPanel());
+  }
+
+  private async showPanel(): Promise<void> {
+    await vscode.commands.executeCommand(`${VIEW_ID}.focus`);
+  }
+
+  private showBadge(value: number): void {
+    if (this.webviewView)
+      this.webviewView.badge = value ? { value, tooltip: `${value} waiting for you` } : undefined;
+  }
+
+  /** Goes where the user can act: the conversation itself, or its card when there is none here. */
+  private async openAgent(id: number): Promise<void> {
+    const agent = this.agents.get(id);
+    if (!agent) return;
+    if (agent.terminalRef) agent.terminalRef.show();
+    else await this.show({ type: 'selectAgent', id });
+  }
+
+  private async openAgentFile(id: unknown, file: unknown): Promise<void> {
+    const agent = this.feed.agents.find((entry) => entry.id === id);
+    // Only files the session itself reported can be opened from the panel.
+    if (typeof file !== 'string' || !agent?.files?.includes(file)) return;
+    const uri = vscode.Uri.file(file);
+    try {
+      await vscode.workspace.fs.stat(uri);
+    } catch {
+      void vscode.window.showWarningMessage(`${path.basename(file)} no longer exists.`);
+      return;
     }
-    return assets;
+    await vscode.commands.executeCommand(
+      hasUncommittedChanges(uri) ? 'git.openChange' : 'vscode.open',
+      uri,
+    );
+  }
+
+  private async focusAgent(id: number): Promise<void> {
+    const agent = this.agents.get(id);
+    if (agent?.terminalRef) {
+      agent.terminalRef.show();
+      return;
+    }
+    if (agent?.agentSource !== 'copilot') {
+      void vscode.window.showWarningMessage(
+        'This session has no attached conversation in this window.',
+      );
+      return;
+    }
+    if (agent.agentType === 'copilot-cli') {
+      void vscode.window.showWarningMessage(
+        'This Copilot session runs in a terminal. Continue it there.',
+      );
+      return;
+    }
+    const modern = agent.agentType === 'copilot-agent';
+    if (!modern && path.relative(this.copilotSessionDir, path.dirname(agent.jsonlFile)) !== '') {
+      void vscode.window.showWarningMessage('Open this session in its original VS Code workspace.');
+      return;
+    }
+    const resource = modern
+      ? vscode.Uri.from({ scheme: 'agent-host-copilotcli', path: `/${agent.sessionId}` })
+      : vscode.Uri.from({
+          scheme: 'vscode-chat-session',
+          authority: 'local',
+          path: `/${Buffer.from(agent.sessionId).toString('base64url')}`,
+        });
+    try {
+      await vscode.commands.executeCommand('vscode.open', resource);
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `Could not open the selected Copilot conversation: ${String(error)}`,
+      );
+    }
+  }
+
+  private get copilotSessionDir(): string {
+    const { storageUri, globalStorageUri } = this.context;
+    return storageUri
+      ? path.join(path.dirname(storageUri.fsPath), 'chatSessions')
+      : path.join(path.dirname(globalStorageUri.fsPath), 'emptyWindowChatSessions');
+  }
+
+  private async openSessionsFolder(): Promise<void> {
+    const folders = [
+      { label: 'Copilot Chat', folder: this.copilotSessionDir },
+      { label: 'Claude Code', folder: getProjectDirPath() },
+    ].filter(({ folder }) => fs.existsSync(folder));
+    if (!folders.length) {
+      void vscode.window.showInformationMessage(
+        'Pixel Agents: this workspace has no Copilot or Claude Code sessions yet.',
+      );
+      return;
+    }
+    const choice =
+      folders.length === 1
+        ? folders[0]
+        : await vscode.window.showQuickPick(
+            folders.map((entry) => ({ ...entry, description: entry.folder })),
+            { title: 'Open sessions folder' },
+          );
+    if (choice) await vscode.env.openExternal(vscode.Uri.file(choice.folder));
+  }
+
+  /** Starts an agent for the Add agent dialog, which stays open until this reports the outcome. */
+  private async launchAgent(message: Record<string, unknown>): Promise<void> {
+    const text = (key: string) => (typeof message[key] === 'string' ? message[key].trim() : '');
+    let error: string | undefined;
+    try {
+      if (message.target === 'copilot') await this.launchCopilot(text('task'));
+      else if (message.target === 'claude') await this.launchClaude(text('task'));
+      else if (message.target === 'custom') {
+        const command = text('command');
+        if (!command || /[\r\n]/.test(command)) throw new Error('Enter a one-line command.');
+        launchCommandTerminal(
+          command,
+          text('name'),
+          this.nextAgentId,
+          this.agents,
+          this.feed,
+          this.persistAgents,
+        );
+      } else throw new Error('Choose an agent type.');
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : String(reason);
+    }
+    this.webview?.postMessage({
+      type: 'agentLaunchResult',
+      requestId: message.requestId,
+      error,
+    });
+  }
+
+  private async launchCopilot(task: string): Promise<void> {
+    const commands = new Set(await vscode.commands.getCommands(true));
+    if (!commands.has('workbench.action.chat.open')) {
+      throw new Error('Copilot Chat is not available. Install or enable GitHub Copilot Chat.');
+    }
+    // A new conversation gets its own transcript, which is how it becomes its own agent.
+    const create = ['workbench.action.chat.newChat', 'workbench.action.chat.new'].find((id) =>
+      commands.has(id),
+    );
+    await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent' });
+    if (create) await vscode.commands.executeCommand(create);
+    if (task) {
+      await vscode.commands.executeCommand('workbench.action.chat.open', {
+        mode: 'agent',
+        query: task,
+      });
+    }
+  }
+
+  private async launchClaude(task: string): Promise<void> {
+    await launchNewTerminal(
+      this.nextAgentId,
+      this.nextTerminalIndex,
+      this.agents,
+      this.activeAgentId,
+      this.knownJsonlFiles,
+      this.fileWatchers,
+      this.pollingTimers,
+      this.waitingTimers,
+      this.permissionTimers,
+      this.jsonlPollTimers,
+      this.projectScanTimer,
+      this.feed,
+      this.persistAgents,
+      undefined,
+      task,
+    );
+  }
+
+  /** Follows the agent's own process, so a missing CLI or an exit is visible on its card. */
+  private watchAgentProcesses(): vscode.Disposable[] {
+    const find = (terminal: vscode.Terminal, execution: vscode.TerminalShellExecution) =>
+      [...this.agents.values()].find(
+        (agent) =>
+          agent.terminalRef === terminal && isAgentCommand(agent, execution.commandLine.value),
+      );
+    return [
+      vscode.window.onDidStartTerminalShellExecution(({ terminal, execution }) => {
+        const agent = find(terminal, execution);
+        if (!agent) return;
+        agent.processSeen = true;
+        if (agent.agentType === 'custom') setLaunchStatus(agent, 'running', this.feed);
+      }),
+      vscode.window.onDidEndTerminalShellExecution(({ terminal, execution, exitCode }) => {
+        const agent = find(terminal, execution);
+        if (!agent) return;
+        cancelWaitingTimer(agent.id, this.waitingTimers);
+        cancelPermissionTimer(agent.id, this.permissionTimers);
+        agent.permissionSent = false;
+        this.feed.postMessage({ type: 'agentToolsClear', id: agent.id });
+        setLaunchStatus(agent, exitCode ? 'failed' : 'finished', this.feed);
+      }),
+    ];
   }
 
   private async loadAllCharacterSprites(): Promise<LoadedCharacterSprites | null> {
@@ -988,200 +816,14 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     return chars;
   }
 
-  private async reloadAndSendFurniture(): Promise<void> {
-    if (!this.assetsRoot || !this.webview) return;
-    try {
-      const assets = await this.loadAllFurnitureAssets();
-      if (assets) {
-        sendAssetsToWebview(this.webview, assets);
-      }
-    } catch (err) {
-      console.error('[Extension] Error reloading furniture assets:', err);
-    }
-  }
-
-  private async reloadAndSendCharacters(): Promise<void> {
-    if (!this.assetsRoot || !this.webview) return;
-    try {
-      const chars = await this.loadAllCharacterSprites();
-      if (chars) {
-        sendCharacterSpritesToWebview(this.webview, chars);
-      }
-    } catch (err) {
-      console.error('[Extension] Error reloading character sprites:', err);
-    }
-  }
-
-  // ── Orchestrator helpers ──────────────────────────────────────────────────
-
-  /** Compute per-room agent counts and send rooms list to webview. */
-  private sendRoomsToWebview(): void {
-    const customRooms = this.context.globalState.get<TeamRoom[]>(GLOBAL_KEY_CUSTOM_ROOMS, []);
-    const rooms = mergeRooms(customRooms);
-
-    // Restore persisted custom room keywords on every sendRoomsToWebview call
-    // (cheap because it's just a Map.set in memory — no I/O)
-    const persistedKeywords = this.context.globalState.get<Record<string, string[]>>(
-      'customRoomKeywords',
-      {},
-    );
-    for (const [roomId, kws] of Object.entries(persistedKeywords)) {
-      setCustomRoomKeywords(roomId, kws);
-    }
-
-    // Count agents per room
-    const agentCounts: Record<string, number> = {};
-    for (const room of rooms) agentCounts[room.id] = 0;
-    for (const agent of this.agents.values()) {
-      const rid = agent.roomId ?? 'general';
-      agentCounts[rid] = (agentCounts[rid] ?? 0) + 1;
-    }
-
-    this.webview?.postMessage({ type: 'roomsUpdate', rooms, agentCounts });
-  }
-
-  /** Send the room assignment for every current agent to the webview. */
-  private sendAgentRoomsToWebview(): void {
-    const assignments: Record<number, string> = {};
-    for (const [id, agent] of this.agents) {
-      assignments[id] = agent.roomId ?? 'general';
-    }
-    this.webview?.postMessage({ type: 'agentRooms', assignments });
-  }
-
-  /** Send custom agent configs to webview. */
-  private sendCustomAgentsToWebview(): void {
-    const configs = this.customAgentManager?.getAll() ?? [];
-    this.webview?.postMessage({ type: 'customAgentsUpdate', configs });
-  }
-
-  // ── Squad helpers ─────────────────────────────────────────────────────────
-
-  /** Send all Squad state (decisions, agent names, squad dir) to webview. */
-  private sendSquadStateToWebview(): void {
-    if (!this.squadManager) return;
-    const decisions = this.squadManager.readDecisions();
-    const agentNames = this.squadManager.getAllNames();
-    const squadDir = this.squadManager.getSquadDir();
-    this.webview?.postMessage({
-      type: 'squadState',
-      decisions,
-      agentNames,
-      squadDir,
-      isInitialised: this.squadManager.isInitialised(),
-    });
-    this.sendSquadNamesToWebview();
-  }
-
-  /** Lightweight push — just agent name mapping. */
-  private sendSquadNamesToWebview(): void {
-    if (!this.squadManager) return;
-    this.webview?.postMessage({
-      type: 'squadNames',
-      agentNames: this.squadManager.getAllNames(),
-    });
-  }
-
-  /** Run squad init and notify webview. */
-  private squadInit(): void {
-    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!wsRoot) {
-      vscode.window.showWarningMessage(
-        'Pixel Agents: No workspace folder open. Cannot init Squad.',
-      );
-      return;
-    }
-    if (!this.squadManager) {
-      this.squadManager = new SquadManager(wsRoot);
-    }
-    const customRooms = this.context.globalState.get<TeamRoom[]>(GLOBAL_KEY_CUSTOM_ROOMS, []);
-    const rooms = mergeRooms(customRooms);
-    this.squadManager.init(rooms);
-
-    const activeAgents = Array.from(this.agents.values()).map((a) => ({
-      id: a.id,
-      roomId: a.roomId,
-      agentType:
-        a.agentType ??
-        (a.agentSource === 'copilot' ? ('copilot-chat' as const) : ('claude-cli' as const)),
-    }));
-    this.squadManager.syncTeam(rooms, activeAgents);
-
-    this.sendSquadStateToWebview();
-    vscode.window.showInformationMessage(
-      `Pixel Agents: Squad initialised in ${this.squadManager.getSquadDir()}`,
-    );
-  }
-
-  /** Run nap and notify webview. */
-  private squadNap(deep = false): void {
-    if (!this.squadManager) {
-      vscode.window.showWarningMessage(
-        'Pixel Agents: Squad not initialised. Run Squad Init first.',
-      );
-      return;
-    }
-    const result = this.squadManager.nap(deep);
-    this.sendSquadStateToWebview();
-    vscode.window.showInformationMessage(
-      `Pixel Agents: Nap complete — archived ${result.archived} decisions, ${result.remaining} remaining.`,
-    );
-  }
-
-  /** Toggle Ralph watch on/off. */
-  private ralphToggle(): void {
-    if (!this.ralphWatcher) {
-      vscode.window.showWarningMessage('Pixel Agents: Squad not initialised.');
-      return;
-    }
-    if (this.ralphWatcher.running) {
-      this.ralphWatcher.stop();
-      vscode.window.showInformationMessage('Pixel Agents: Ralph watch stopped.');
-    } else {
-      this.ralphWatcher.start();
-      vscode.window.showInformationMessage(
-        'Pixel Agents: Ralph watch started — polling GitHub Issues.',
-      );
-    }
-  }
-
-  /**
-   * Log a tool event for a given agent and broadcast to audit + activity feed.
-   * Called by external tool event interceptors / hook handler wrappers.
-   */
-  logAgentToolEvent(agentId: number, toolName: string, done: boolean): void {
-    const agent = this.agents.get(agentId);
-    if (!agent) return;
-    const roomId = agent.roomId ?? 'general';
-    const agentType =
-      agent.agentType ?? (agent.agentSource === 'copilot' ? 'copilot-chat' : 'claude-cli');
-    const label = `Agent #${agentId}`;
-    this.auditLogger?.log(
-      roomId,
-      agentId,
-      agentType,
-      label,
-      done ? 'tool_done' : 'tool_start',
-      toolName,
-    );
-    // Also post a lightweight activity event for the real-time feed
-    this.webview?.postMessage({
-      type: 'activityEvent',
-      agentId,
-      roomId,
-      agentType,
-      event: done ? 'tool_done' : 'tool_start',
-      detail: toolName,
-      timestamp: Date.now(),
-    });
-  }
-
   dispose() {
     this.factory.dispose();
     this.pixelAgentsServer?.stop();
     this.pixelAgentsServer = null;
     this.hookEventHandler?.dispose();
     this.hookEventHandler = null;
+    // The saved list stays as it is, so that a reload can pick these sessions up again.
+    const keepSaved = () => undefined;
     for (const id of [...this.agents.keys()]) {
       removeAgent(
         id,
@@ -1191,9 +833,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         this.waitingTimers,
         this.permissionTimers,
         this.jsonlPollTimers,
-        this.persistAgents,
+        keepSaved,
       );
     }
+    this.feed.dispose();
+    this.attention.dispose();
     if (this.projectScanTimer.current) {
       clearInterval(this.projectScanTimer.current);
       this.projectScanTimer.current = null;
@@ -1206,16 +850,29 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       clearInterval(this.staleCheckTimer);
       this.staleCheckTimer = null;
     }
-    if (this.copilotScannerCleanup) {
-      this.copilotScannerCleanup();
-      this.copilotScannerCleanup = null;
-    }
+    this.copilotScanner?.dispose();
+    this.copilotScanner = null;
     for (const timer of this.copilotPollingTimers.values()) {
       clearInterval(timer);
     }
     this.copilotPollingTimers.clear();
-    this.ralphWatcher?.dispose();
-    this.ralphWatcher = null;
+  }
+}
+
+/** Whether Git has a diff to show, using VS Code's built-in Git extension. */
+function hasUncommittedChanges(uri: vscode.Uri): boolean {
+  interface GitApi {
+    getRepository(
+      uri: vscode.Uri,
+    ): { state: { workingTreeChanges: Array<{ uri: vscode.Uri }> } } | null;
+  }
+  const git = vscode.extensions.getExtension<{ getAPI(version: 1): GitApi }>('vscode.git');
+  if (!git?.isActive) return false;
+  try {
+    const changes = git.exports.getAPI(1).getRepository(uri)?.state.workingTreeChanges ?? [];
+    return changes.some((change) => change.uri.toString() === uri.toString());
+  } catch {
+    return false;
   }
 }
 
@@ -1231,5 +888,17 @@ function getWebviewContent(webview: vscode.Webview, extensionUri: vscode.Uri): s
     return `${attr}="${webviewUri}"`;
   });
 
-  return html;
+  // The panel shows text from transcripts, so it may only load what ships with the extension.
+  const own = webview.cspSource;
+  const policy = [
+    "default-src 'none'",
+    `script-src ${own}`,
+    `style-src ${own} 'unsafe-inline'`,
+    `img-src ${own} data:`,
+    `font-src ${own}`,
+  ].join('; ');
+  return html.replace(
+    '<head>',
+    `<head>\n    <meta http-equiv="Content-Security-Policy" content="${policy}" />`,
+  );
 }

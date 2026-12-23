@@ -8,7 +8,6 @@ export const ENGINEER_MEMBERS = [
   'devG',
   'devH',
 ] as const;
-export const FACTORY_WORKER_IDS = ENGINEER_MEMBERS.map((_, index) => 1_000_000_001 + index);
 export const DEFAULT_ENGINEERS = 2;
 
 export function engineerCount(value: unknown): number {
@@ -75,6 +74,16 @@ export function specialistBrief(role?: string): string {
 
 export function needsCreativeReview(role?: string): boolean {
   return role === 'Designer' || role === 'Demo producer';
+}
+
+/** Tickets that cannot continue until a person reviews, merges or retries them. */
+export function ticketsForYou(run: FactoryRun | null | undefined): FactoryTask[] {
+  return (run?.tasks ?? []).filter(
+    (task) =>
+      task.phase === 'failed' ||
+      (task.phase === 'review' &&
+        (!run?.autoMerge || !!task.error || needsCreativeReview(task.role))),
+  );
 }
 
 /** Planner-supplied context for one task. `dependsOn` holds indexes of earlier tasks. */
@@ -251,6 +260,8 @@ export interface FactoryState {
   run: FactoryRun | null;
   workerTools?: string[];
   directories?: { repository: string; storage: string };
+  /** Commands recognised from the repository's own project files. */
+  suggested?: { setupCommand: string; verifyCommand: string };
   conversations?: Partial<Record<FactoryMember, FactoryThreadEntry[]>>;
   planning?: { goal: string; startedAt: number; activity?: string } | null;
   proposal?: FactoryProposal | null;
@@ -266,7 +277,7 @@ export interface FactoryState {
  */
 export function readCopilotEvent(
   line: string,
-): { kind: 'message'; text: string } | { kind: 'tool'; text: string } | null {
+): { kind: 'message' | 'tool' | 'session'; text: string } | null {
   let event: unknown;
   try {
     event = JSON.parse(line);
@@ -275,6 +286,8 @@ export function readCopilotEvent(
   }
   if (!isRecord(event) || !isRecord(event.data)) return null;
   const data = event.data;
+  if (event.type === 'session.start' && typeof data.sessionId === 'string')
+    return { kind: 'session', text: data.sessionId };
   if (event.type === 'assistant.message' && typeof data.content === 'string' && data.content.trim())
     return { kind: 'message', text: data.content };
   if (event.type === 'tool.execution_start') {

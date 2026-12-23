@@ -4,15 +4,125 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import { JSONL_POLL_INTERVAL_MS } from '../server/src/constants.js';
-import {
-  TERMINAL_NAME_PREFIX,
-  WORKSPACE_KEY_AGENT_SEATS,
-  WORKSPACE_KEY_AGENTS,
-} from './constants.js';
+import { TERMINAL_NAME_PREFIX, WORKSPACE_KEY_AGENTS } from './constants.js';
 import { ensureProjectScan, readNewLines, startFileWatching } from './fileWatcher.js';
-import { migrateAndLoadLayout } from './layoutPersistence.js';
+import { claudeLaunch, commandName } from './launchCommand.js';
+import type { MessageSink } from './liveFeed.js';
+import { summarizeClaudeTranscript } from './recap.js';
 import { cancelPermissionTimer, cancelWaitingTimer } from './timerManager.js';
 import type { AgentState, PersistedAgent } from './types.js';
+
+const RESTORE_MAX_AGE_MS = 30 * 60_000;
+
+function terminalFolder(terminal: vscode.Terminal | undefined): string | undefined {
+  const options = terminal?.creationOptions;
+  const cwd =
+    terminal?.shellIntegration?.cwd ?? (options && 'cwd' in options ? options.cwd : undefined);
+  return typeof cwd === 'string' ? cwd : cwd?.fsPath;
+}
+
+function newAgent(
+  fields: Pick<AgentState, 'id' | 'sessionId' | 'projectDir' | 'jsonlFile'> & Partial<AgentState>,
+): AgentState {
+  return {
+    isExternal: false,
+    fileOffset: 0,
+    lineBuffer: '',
+    activeToolIds: new Set(),
+    activeToolStatuses: new Map(),
+    activeToolNames: new Map(),
+    activeSubagentToolIds: new Map(),
+    activeSubagentToolNames: new Map(),
+    backgroundAgentToolIds: new Set(),
+    isWaiting: false,
+    permissionSent: false,
+    hadToolsInTurn: false,
+    lastDataAt: 0,
+    linesProcessed: 0,
+    seenUnknownRecordTypes: new Set(),
+    hookDelivered: false,
+    ...fields,
+  };
+}
+
+export function setLaunchStatus(
+  agent: AgentState,
+  status: NonNullable<AgentState['launchStatus']>,
+  webview: MessageSink | undefined,
+): void {
+  agent.launchStatus = status;
+  webview?.postMessage({ type: 'agentStatus', id: agent.id, status });
+}
+
+/** Once the agent has exited, its terminal is a plain shell. */
+export function hasExited(agent: AgentState): boolean {
+  return agent.launchStatus === 'finished' || agent.launchStatus === 'failed';
+}
+
+/** Whether a shell command that started or ended in this agent's terminal is the agent itself. */
+export function isAgentCommand(agent: AgentState, commandLine: string): boolean {
+  return commandLine.includes(agent.launchCommand ?? agent.sessionId);
+}
+
+const SHELL_READY_TIMEOUT_MS = 10_000;
+
+/**
+ * Runs a command once the shell can take it. Text typed while a shell is still starting can be
+ * discarded, so typing is only the fallback for shells without VS Code's integration.
+ */
+function runWhenReady(terminal: vscode.Terminal, command: string): void {
+  let done = false;
+  const run = (shell?: vscode.TerminalShellIntegration) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    ready.dispose();
+    if (terminal.exitStatus) return;
+    if (shell) shell.executeCommand(command);
+    else terminal.sendText(command);
+  };
+  const ready = vscode.window.onDidChangeTerminalShellIntegration((event) => {
+    if (event.terminal === terminal) run(event.shellIntegration);
+  });
+  const timer = setTimeout(() => run(), SHELL_READY_TIMEOUT_MS);
+  if (terminal.shellIntegration) run(terminal.shellIntegration);
+}
+
+/** Runs any command in a terminal and shows it as an agent. It has no transcript to follow. */
+export function launchCommandTerminal(
+  command: string,
+  name: string,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  webview: MessageSink | undefined,
+  persistAgents: () => void,
+): void {
+  const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
+  const label = name || commandName(command);
+  const terminal = vscode.window.createTerminal({ name: label, cwd });
+  const agent = newAgent({
+    id: nextAgentIdRef.current++,
+    sessionId: crypto.randomUUID(),
+    terminalRef: terminal,
+    projectDir: '',
+    jsonlFile: '',
+    agentType: 'custom',
+    label,
+    launchCommand: command,
+  });
+  agents.set(agent.id, agent);
+  persistAgents();
+  webview?.postMessage({
+    type: 'agentCreated',
+    id: agent.id,
+    label,
+    agentType: 'custom',
+    workingDirectory: cwd,
+  });
+  setLaunchStatus(agent, 'terminal', webview);
+  terminal.show();
+  runWhenReady(terminal, command);
+}
 
 export function getProjectDirPath(cwd?: string): string {
   // Fall back to home directory when no workspace folder is open.
@@ -67,12 +177,10 @@ export async function launchNewTerminal(
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
   projectScanTimerRef: { current: ReturnType<typeof setInterval> | null },
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
   persistAgents: () => void,
   folderPath?: string,
-  bypassPermissions?: boolean,
   initialTask?: string,
-  roomId?: string,
 ): Promise<void> {
   const folders = vscode.workspace.workspaceFolders;
   // Use home directory as fallback cwd when no workspace is open (common on Linux/macOS).
@@ -81,28 +189,10 @@ export async function launchNewTerminal(
   const cwd = folderPath || folders?.[0]?.uri.fsPath || os.homedir();
   const isMultiRoot = !!(folders && folders.length > 1);
   const idx = nextTerminalIndexRef.current++;
-  const terminal = vscode.window.createTerminal({
-    name: `${TERMINAL_NAME_PREFIX} #${idx}`,
-    cwd,
-  });
-  terminal.show();
-
+  const label = `${TERMINAL_NAME_PREFIX} #${idx}`;
   const sessionId = crypto.randomUUID();
-  const claudeCmd = bypassPermissions
-    ? `claude --session-id ${sessionId} --dangerously-skip-permissions`
-    : `claude --session-id ${sessionId}`;
-  terminal.sendText(claudeCmd);
-
-  // If an initial task was provided, send it to the terminal after a short delay
-  // so Claude has time to start its interactive prompt before input arrives.
-  if (initialTask && initialTask.trim()) {
-    // Escape for shell: wrap in single quotes, escape internal single quotes
-    const escaped = initialTask.replace(/'/g, "'\\''");
-    // Use a small delay so Claude is ready to receive input
-    setTimeout(() => {
-      terminal.sendText(`'${escaped}'`);
-    }, 2500);
-  }
+  const launch = claudeLaunch(sessionId, initialTask, vscode.env.shell);
+  const terminal = vscode.window.createTerminal({ name: label, cwd, env: launch.env });
 
   const projectDir = getProjectDirPath(cwd);
 
@@ -113,32 +203,16 @@ export async function launchNewTerminal(
   // Create agent immediately (before JSONL file exists)
   const id = nextAgentIdRef.current++;
   const folderName = isMultiRoot && cwd ? path.basename(cwd) : undefined;
-  const agent: AgentState = {
+  const agent = newAgent({
     id,
     sessionId,
     terminalRef: terminal,
-    isExternal: false,
     projectDir,
     jsonlFile: expectedFile,
-    fileOffset: 0,
-    lineBuffer: '',
-    activeToolIds: new Set(),
-    activeToolStatuses: new Map(),
-    activeToolNames: new Map(),
-    activeSubagentToolIds: new Map(),
-    activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
-    isWaiting: false,
-    permissionSent: false,
-    hadToolsInTurn: false,
-    lastDataAt: 0,
-    linesProcessed: 0,
-    seenUnknownRecordTypes: new Set(),
     folderName,
-    hookDelivered: false,
-    roomId: roomId ?? 'general',
     agentType: 'claude-cli',
-  };
+    label,
+  });
 
   agents.set(id, agent);
   activeAgentIdRef.current = id;
@@ -147,11 +221,20 @@ export async function launchNewTerminal(
   webview?.postMessage({
     type: 'agentCreated',
     id,
+    label,
     folderName,
-    roomId: agent.roomId,
     agentType: 'claude-cli',
     workingDirectory: cwd,
   });
+  setLaunchStatus(agent, 'starting', webview);
+  terminal.show();
+  runWhenReady(terminal, launch.command);
+  if (launch.pasteTask && initialTask) {
+    await vscode.env.clipboard.writeText(initialTask);
+    void vscode.window.showInformationMessage(
+      'Pixel Agents: task copied to the clipboard. Paste it once Claude is ready.',
+    );
+  }
 
   ensureProjectScan(
     projectDir,
@@ -180,6 +263,8 @@ export async function launchNewTerminal(
         );
         clearInterval(pollTimer);
         jsonlPollTimers.delete(id);
+        if (agent.launchStatus === 'starting' || agent.launchStatus === 'unconfirmed')
+          setLaunchStatus(agent, 'ready', webview);
         startFileWatching(
           id,
           agent.jsonlFile,
@@ -191,8 +276,15 @@ export async function launchNewTerminal(
           webview,
         );
         readNewLines(id, agents, waitingTimers, permissionTimers, webview);
-      } else if (pollCount === 10) {
-        // After 10s of polling, warn with path details to help diagnose path encoding mismatches
+      } else if (pollCount === 20) {
+        // Claude writes nothing until its first prompt, so a quiet but running CLI is simply ready.
+        if (agent.launchStatus === 'starting')
+          setLaunchStatus(
+            agent,
+            agent.processSeen && !initialTask ? 'ready' : 'unconfirmed',
+            webview,
+          );
+        // After 20s of polling, warn with path details to help diagnose path encoding mismatches
         const dirExists = fs.existsSync(projectDir);
         let dirContents = '';
         if (dirExists) {
@@ -209,7 +301,7 @@ export async function launchNewTerminal(
           dirContents = 'Dir does not exist';
         }
         console.warn(
-          `[Pixel Agents] Agent ${id}: JSONL file not found after 10s. ` +
+          `[Pixel Agents] Agent ${id}: JSONL file not found after 20s. ` +
             `Expected: ${agent.jsonlFile}. ${dirContents}`,
         );
       }
@@ -271,17 +363,36 @@ export function persistAgents(
       isExternal: agent.isExternal || undefined,
       agentSource: agent.agentSource,
       agentType: agent.agentType,
-      roomId: agent.roomId,
       jsonlFile: agent.jsonlFile,
       projectDir: agent.projectDir,
       folderName: agent.folderName,
+      label: agent.label,
+      launchCommand: agent.launchCommand,
     });
   }
   context.workspaceState.update(WORKSPACE_KEY_AGENTS, persisted);
 }
 
+/** Shows what a session was last asked, answered and doing before it was picked up here. */
+export function reportClaudeHistory(agent: AgentState, webview: MessageSink | undefined): void {
+  try {
+    const { status, ...recap } = summarizeClaudeTranscript(agent.jsonlFile);
+    webview?.postMessage({ type: 'agentRecap', id: agent.id, ...recap, replay: true });
+    if (!status) return;
+    agent.isWaiting = status === 'waiting';
+    agent.active = status === 'active';
+    webview?.postMessage({ type: 'agentStatus', id: agent.id, status, replay: true });
+  } catch {
+    // An unreadable history only means that the card starts empty.
+  }
+}
+
+/**
+ * Reattaches sessions from before a window reload. Returns the ones whose terminal VS Code has not
+ * brought back yet.
+ */
 export function restoreAgents(
-  context: vscode.ExtensionContext,
+  persisted: PersistedAgent[],
   nextAgentIdRef: { current: number },
   nextTerminalIndexRef: { current: number },
   agents: Map<number, AgentState>,
@@ -293,11 +404,11 @@ export function restoreAgents(
   jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
   projectScanTimerRef: { current: ReturnType<typeof setInterval> | null },
   activeAgentIdRef: { current: number | null },
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
   doPersist: () => void,
-): void {
-  const persisted = context.workspaceState.get<PersistedAgent[]>(WORKSPACE_KEY_AGENTS, []);
-  if (persisted.length === 0) return;
+): PersistedAgent[] {
+  const missing: PersistedAgent[] = [];
+  if (persisted.length === 0) return missing;
 
   const liveTerminals = vscode.window.terminals;
   let maxId = 0;
@@ -305,59 +416,54 @@ export function restoreAgents(
   let restoredProjectDir: string | null = null;
 
   for (const p of persisted) {
-    // Skip agents already in the map — prevents duplicate file watchers on re-entry
-    // (webviewReady fires on every panel focus, re-calling restoreAgents each time)
-    if (agents.has(p.id)) {
-      knownJsonlFiles.add(p.jsonlFile);
-      continue;
-    }
+    // The Copilot scanner finds recent conversations again and follows them with its own parser.
+    if (p.agentSource === 'copilot') continue;
 
     let terminal: vscode.Terminal | undefined;
     const isExternal = p.isExternal ?? false;
 
     if (isExternal) {
-      // External agents — restore if JSONL file still exists on disk
+      // Only recent ones: the scanner finds an older session again as soon as it is used.
       try {
-        if (!fs.existsSync(p.jsonlFile)) continue;
+        if (Date.now() - fs.statSync(p.jsonlFile).mtimeMs > RESTORE_MAX_AGE_MS) continue;
       } catch {
         continue;
       }
     } else {
       // Terminal agents — find matching terminal by name
-      terminal = liveTerminals.find((t) => t.name === p.terminalName);
-      if (!terminal) continue;
+      const owned = new Set([...agents.values()].map((agent) => agent.terminalRef));
+      terminal = liveTerminals.find((t) => t.name === p.terminalName && !owned.has(t));
+      if (!terminal) {
+        missing.push(p);
+        continue;
+      }
     }
 
-    const agent: AgentState = {
+    const agent = newAgent({
       id: p.id,
       sessionId: p.sessionId || path.basename(p.jsonlFile, '.jsonl'),
       terminalRef: terminal,
       isExternal,
       agentSource: p.agentSource,
       agentType: p.agentType,
-      roomId: p.roomId,
       projectDir: p.projectDir,
       jsonlFile: p.jsonlFile,
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      backgroundAgentToolIds: new Set(),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
-      lastDataAt: 0,
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
       folderName: p.folderName,
-      hookDelivered: false,
-    };
+      label: p.label,
+      launchCommand: p.launchCommand,
+    });
 
     agents.set(p.id, agent);
-    knownJsonlFiles.add(p.jsonlFile);
+    if (p.jsonlFile) knownJsonlFiles.add(p.jsonlFile);
+    webview?.postMessage({
+      type: 'agentCreated',
+      id: p.id,
+      label: p.label,
+      folderName: p.folderName,
+      agentType: p.agentType,
+      isExternal,
+      workingDirectory: terminalFolder(terminal),
+    });
     if (isExternal) {
       console.log(`[Pixel Agents] Restored external agent ${p.id} → ${path.basename(p.jsonlFile)}`);
     } else {
@@ -372,13 +478,18 @@ export function restoreAgents(
       if (idx > maxIdx) maxIdx = idx;
     }
 
+    if (p.agentType === 'custom') {
+      setLaunchStatus(agent, 'terminal', webview);
+      continue;
+    }
+
     restoredProjectDir = p.projectDir;
 
     // Start file watching if JSONL exists, skipping to end of file
     try {
       if (fs.existsSync(p.jsonlFile)) {
-        const stat = fs.statSync(p.jsonlFile);
-        agent.fileOffset = stat.size;
+        agent.fileOffset = fs.statSync(p.jsonlFile).size;
+        reportClaudeHistory(agent, webview);
         startFileWatching(
           p.id,
           p.jsonlFile,
@@ -421,35 +532,6 @@ export function restoreAgents(
     }
   }
 
-  // After a short delay, remove restored terminal agents that never received data.
-  // These are dead terminals restored by VS Code (e.g., after /clear or restart)
-  // where Claude is no longer running.
-  const restoredTerminalIds = [...agents.entries()]
-    .filter(([, a]) => !a.isExternal && a.terminalRef)
-    .map(([id]) => id);
-  if (restoredTerminalIds.length > 0) {
-    setTimeout(() => {
-      for (const id of restoredTerminalIds) {
-        const agent = agents.get(id);
-        if (agent && !agent.isExternal && agent.linesProcessed === 0) {
-          console.log(`[Pixel Agents] Removing restored terminal agent ${id}: no data received`);
-          agent.terminalRef?.dispose();
-          removeAgent(
-            id,
-            agents,
-            fileWatchers,
-            pollingTimers,
-            waitingTimers,
-            permissionTimers,
-            jsonlPollTimers,
-            doPersist,
-          );
-          webview?.postMessage({ type: 'agentClosed', id });
-        }
-      }
-    }, 10_000); // 10 seconds grace period
-  }
-
   // Advance counters past restored IDs
   if (maxId >= nextAgentIdRef.current) {
     nextAgentIdRef.current = maxId + 1;
@@ -478,108 +560,30 @@ export function restoreAgents(
       doPersist,
     );
   }
+  return missing;
 }
 
-export function sendExistingAgents(
-  agents: Map<number, AgentState>,
-  context: vscode.ExtensionContext,
-  webview: vscode.Webview | undefined,
-): void {
-  if (!webview) return;
-  const agentIds: number[] = [];
-  for (const id of agents.keys()) {
-    agentIds.push(id);
-  }
-  agentIds.sort((a, b) => a - b);
-
-  // Include persisted palette/seatId from separate key
-  const agentMeta = context.workspaceState.get<
-    Record<string, { palette?: number; seatId?: string }>
-  >(WORKSPACE_KEY_AGENT_SEATS, {});
-
-  // Include folderName, isExternal, agentSource, roomId, and agentType per agent
-  const folderNames: Record<number, string> = {};
-  const externalAgents: Record<number, boolean> = {};
-  const workingDirectories: Record<number, string> = {};
-  const agentSources: Record<number, string> = {};
-  const agentRooms: Record<number, string> = {};
-  const agentTypes: Record<number, string> = {};
-  for (const [id, agent] of agents) {
-    const options = agent.terminalRef?.creationOptions;
-    const cwd =
-      agent.terminalRef?.shellIntegration?.cwd ??
-      (options && 'cwd' in options ? options.cwd : undefined);
-    if (cwd) workingDirectories[id] = typeof cwd === 'string' ? cwd : cwd.fsPath;
-    if (agent.folderName) {
-      folderNames[id] = agent.folderName;
-    }
-    if (agent.isExternal) {
-      externalAgents[id] = true;
-    }
-    if (agent.agentSource) {
-      agentSources[id] = agent.agentSource;
-    }
-    agentRooms[id] = agent.roomId ?? 'general';
-    if (agent.agentType) {
-      agentTypes[id] = agent.agentType;
-    }
-  }
-  console.log(
-    `[Pixel Agents] sendExistingAgents: agents=${JSON.stringify(agentIds)}, meta=${JSON.stringify(agentMeta)}`,
-  );
-
-  webview.postMessage({
-    type: 'existingAgents',
-    agents: agentIds,
-    agentMeta,
-    folderNames,
-    externalAgents,
-    workingDirectories,
-    agentSources,
-    agentRooms,
-    agentTypes,
-  });
-  // The caller sends current statuses after this message.
-}
-
+/** Reports what a session that was already running is doing. `replay` means nothing just happened. */
 export function sendCurrentAgentStatuses(
   agents: Map<number, AgentState>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   if (!webview) return;
-  for (const [agentId, agent] of agents) {
-    // Re-send active tools
+  for (const [id, agent] of agents) {
     for (const [toolId, status] of agent.activeToolStatuses) {
-      const toolName = agent.activeToolNames.get(toolId) ?? '';
-      webview.postMessage({
-        type: 'agentToolStart',
-        id: agentId,
-        toolId,
-        status,
-        toolName,
-      });
+      webview.postMessage({ type: 'agentToolStart', id, toolId, status, replay: true });
     }
-    // Re-send waiting status
-    if (agent.isWaiting) {
-      webview.postMessage({
-        type: 'agentStatus',
-        id: agentId,
-        status: 'waiting',
-      });
+    if (agent.permissionSent) {
+      webview.postMessage({ type: 'agentToolPermission', id, replay: true });
+      continue;
     }
+    const status = hasExited(agent)
+      ? agent.launchStatus
+      : agent.isWaiting
+        ? 'waiting'
+        : agent.active || agent.hadToolsInTurn
+          ? 'active'
+          : agent.launchStatus;
+    if (status) webview.postMessage({ type: 'agentStatus', id, status, replay: true });
   }
-}
-
-export function sendLayout(
-  context: vscode.ExtensionContext,
-  webview: vscode.Webview | undefined,
-  defaultLayout?: Record<string, unknown> | null,
-): void {
-  if (!webview) return;
-  const result = migrateAndLoadLayout(context, defaultLayout);
-  webview.postMessage({
-    type: 'layoutLoaded',
-    layout: result?.layout ?? null,
-    wasReset: result?.wasReset ?? false,
-  });
 }

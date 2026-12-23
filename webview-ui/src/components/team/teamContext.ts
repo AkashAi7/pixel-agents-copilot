@@ -4,15 +4,11 @@ import type { FactoryRun, FactoryState } from '../../../../shared/factory.js';
 import type { Author, Command } from './model.js';
 import { ENGINEERS, LEAD } from './model.js';
 
-export type Target = { kind: 'team' } | { kind: 'ticket'; taskId: string };
-
 export interface TeamContextValue {
   state: FactoryState | undefined;
   run: FactoryRun | null;
   pending: boolean;
   command: Command;
-  workerPalette: (worker: number) => { palette: number; hueShift: number };
-  leadPalette: number;
   openTicket: (taskId: string) => void;
   messageTicket: (taskId: string) => void;
 }

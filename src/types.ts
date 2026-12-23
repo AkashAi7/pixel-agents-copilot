@@ -1,6 +1,8 @@
 import type * as vscode from 'vscode';
 
-export type AgentType = 'claude-cli' | 'copilot-chat' | 'local-cli' | 'custom';
+import type { LiveStatus } from '../shared/liveAgents.js';
+
+export type AgentType = 'claude-cli' | 'copilot-chat' | 'copilot-agent' | 'copilot-cli' | 'custom';
 
 export interface AgentState {
   id: number;
@@ -13,8 +15,6 @@ export interface AgentState {
   agentSource?: 'claude' | 'copilot';
   /** Orchestrator agent type classification */
   agentType?: AgentType;
-  /** Team room this agent is assigned to */
-  roomId?: string;
   projectDir: string;
   jsonlFile: string;
   fileOffset: number;
@@ -38,6 +38,18 @@ export interface AgentState {
   seenUnknownRecordTypes: Set<string>;
   /** Whether a hook event has been delivered for this agent (suppresses heuristic timers) */
   hookDelivered: boolean;
+  /** Conversation title or terminal name shown on the card */
+  label?: string;
+  /** Reported by the session itself, when there is no terminal to ask */
+  workingDirectory?: string;
+  /** Shell command of a custom agent, which has no transcript */
+  launchCommand?: string;
+  /** Terminal lifecycle, for states the transcript cannot report */
+  launchStatus?: LiveStatus;
+  /** VS Code reported the agent's own process starting, so its exit will be reported too */
+  processSeen?: boolean;
+  /** A turn is in progress, even when no tool is running */
+  active?: boolean;
 }
 
 export interface PersistedAgent {
@@ -51,69 +63,10 @@ export interface PersistedAgent {
   agentSource?: 'claude' | 'copilot';
   /** Orchestrator agent type */
   agentType?: AgentType;
-  /** Team room assignment */
-  roomId?: string;
   jsonlFile: string;
   projectDir: string;
   /** Workspace folder name (only set for multi-root workspaces) */
   folderName?: string;
-}
-
-// ── Orchestrator Types ──────────────────────────────────────────────────────
-
-export interface TeamRoom {
-  id: string;
-  name: string;
-  color: string;
-  icon: string;
-  description: string;
-  isBuiltIn: boolean;
-  createdAt?: number;
-}
-
-export interface AuditEntry {
-  id: string;
-  timestamp: number;
-  roomId: string;
-  agentId: number;
-  agentType: AgentType;
-  agentLabel: string;
-  event: 'tool_start' | 'tool_done' | 'agent_created' | 'agent_removed' | 'message' | 'subagent_spawn';
-  detail: string;
-}
-
-export interface CustomAgentConfig {
-  id: string;
-  name: string;
-  roomId: string;
-  command: string;
-  args?: string[];
-  color?: string;
-  description?: string;
-  createdAt: number;
-}
-
-// ── Squad Types ──────────────────────────────────────────────────────────────
-
-/** GitHub Issue as returned by `gh issue list --json`. */
-export interface GitHubIssue {
-  number: number;
-  title: string;
-  body: string;
-  labels: string[];
-  createdAt: string;
-  url: string;
-  state: string;
-  assignees: string[];
-}
-
-/** Status of the Ralph watch loop. */
-export interface RalphStatus {
-  running: boolean;
-  uptime?: number;
-  lastPoll?: number;
-  nextPoll?: number;
-  round: number;
-  intervalMs: number;
-  lastError?: string;
+  label?: string;
+  launchCommand?: string;
 }

@@ -2,15 +2,15 @@
 
 ## Supported Versions
 
-| Version | Supported |
-|---------|-----------|
+| Version | Supported          |
+| ------- | ------------------ |
 | 1.x.x   | :white_check_mark: |
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities through [GitHub's private vulnerability reporting](https://github.com/pablodelucca/pixel-agents/security/advisories/new).
+[Open an issue](https://github.com/AkashAi7/pixel-agents-copilot/issues/new/choose) that asks for a private contact, and wait for a reply before sharing any details.
 
-**Do not open a public issue for security vulnerabilities.**
+**Do not describe the vulnerability in a public issue.**
 
 We will acknowledge your report within 7 days and aim to release a fix within 30 days of confirmation.
 

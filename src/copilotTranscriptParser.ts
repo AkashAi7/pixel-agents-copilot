@@ -16,8 +16,8 @@
  *   - kind 2, k: ["requests"]                                                       → new request started
  */
 
-import type * as vscode from 'vscode';
-
+import type { MessageSink } from './liveFeed.js';
+import type { Recap } from './recap.js';
 import { cancelWaitingTimer, startWaitingTimer } from './timerManager.js';
 import type { AgentState } from './types.js';
 
@@ -86,10 +86,13 @@ export function formatCopilotToolStatus(
 // ── JSONL line parser ───────────────────────────────────────────────────────
 
 export type CopilotLineResult =
-  | { type: 'new_request'; requestIndex: number }
+  | { type: 'new_request'; requestIndex: number; prompt?: string }
   | { type: 'tool_start'; toolId: string; toolCallId: string; status: string; requestIndex: number }
   | { type: 'tool_done'; toolId: string; toolCallId: string; status: string; requestIndex: number }
   | { type: 'turn_complete'; requestIndex: number }
+  | { type: 'needs_input' }
+  | { type: 'resumed' }
+  | { type: 'title'; title: string }
   | { type: 'unknown' };
 
 export function parseCopilotLine(line: string): CopilotLineResult {
@@ -103,10 +106,16 @@ export function parseCopilotLine(line: string): CopilotLineResult {
     if (kind === 1 && Array.isArray(k)) {
       // ["requests", N, "modelState"] with value === 1 → turn complete
       if (k.length === 3 && k[0] === 'requests' && k[2] === 'modelState') {
-        const modelState = v as Record<string, unknown> | undefined;
-        if (modelState?.value === 1) {
+        // 0 pending, 1 complete, 2 cancelled, 3 failed, 4 waiting for the user to approve or answer
+        const value = (v as Record<string, unknown> | undefined)?.value;
+        if (value === 1 || value === 2 || value === 3) {
           return { type: 'turn_complete', requestIndex: k[1] as number };
         }
+        if (value === 4) return { type: 'needs_input' };
+        if (value === 0) return { type: 'resumed' };
+      }
+      if (k.length === 1 && k[0] === 'customTitle' && typeof v === 'string' && v.trim()) {
+        return { type: 'title', title: v.trim() };
       }
     }
 
@@ -116,7 +125,9 @@ export function parseCopilotLine(line: string): CopilotLineResult {
       if (k.length === 1 && k[0] === 'requests') {
         // The first item in v has the requestId at v[0].requestId (check positively)
         const requestIndex = 0; // new request is always appended; exact index not critical here
-        return { type: 'new_request', requestIndex };
+        const { message } = (v.at(-1) ?? {}) as { message?: { text?: unknown } };
+        const prompt = typeof message?.text === 'string' ? message.text.trim() : '';
+        return { type: 'new_request', requestIndex, ...(prompt ? { prompt } : {}) };
       }
 
       // ["requests", N, "response"] — response items (may contain tool calls)
@@ -152,6 +163,55 @@ export function parseCopilotLine(line: string): CopilotLineResult {
   }
 }
 
+export interface CopilotSessionSummary extends Recap {
+  /** False for a chat that was opened but never used. */
+  started: boolean;
+  title?: string;
+  state?: 'active' | 'waiting' | 'needsInput';
+}
+
+function stateOf(modelState: unknown): CopilotSessionSummary['state'] {
+  const value = (modelState as { value?: unknown } | undefined)?.value;
+  return value === 0 ? 'active' : value === 4 ? 'needsInput' : 'waiting';
+}
+
+/** Reads the title and latest state from a session's history without replaying it. */
+export async function summarizeCopilotSession(
+  lines: AsyncIterable<string> | Iterable<string>,
+): Promise<CopilotSessionSummary> {
+  const summary: CopilotSessionSummary = { started: false };
+  for await (const line of lines) {
+    // Lines can be megabytes long; their key path is always near the start.
+    const head = line.slice(0, 200);
+    if (head.startsWith('{"kind":0')) {
+      // A compacted history keeps earlier requests inside this first snapshot.
+      try {
+        const { customTitle, requests } = JSON.parse(line).v;
+        if (typeof customTitle === 'string' && customTitle.trim())
+          summary.title = customTitle.trim();
+        if (Array.isArray(requests) && requests.length) {
+          summary.started = true;
+          summary.state = stateOf(requests.at(-1)?.modelState);
+        }
+      } catch {
+        /* an unreadable snapshot leaves the later records to decide */
+      }
+      continue;
+    }
+    if (!head.includes('"requests"') && !head.includes('"customTitle"')) continue;
+    if (head.includes('"requests"')) summary.started = true;
+    // Responses hold nearly all of the bytes and nothing needed here.
+    if (head.includes('"response"]')) continue;
+    const result = parseCopilotLine(line);
+    if (result.type === 'new_request' && result.prompt) summary.prompt = result.prompt;
+    if (result.type === 'title') summary.title = result.title;
+    else if (result.type === 'turn_complete') summary.state = 'waiting';
+    else if (result.type === 'needs_input') summary.state = 'needsInput';
+    else if (result.type !== 'unknown') summary.state = 'active';
+  }
+  return summary;
+}
+
 // ── Line processor (drives AgentState and webview messages) ────────────────
 
 /**
@@ -171,7 +231,7 @@ export function processCopilotLine(
   line: string,
   agents: Map<number, AgentState>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   const agent = agents.get(agentId);
   if (!agent) return;
@@ -180,13 +240,34 @@ export function processCopilotLine(
   agent.linesProcessed++;
 
   const result = parseCopilotLine(line);
+  if (agent.permissionSent && result.type !== 'unknown' && result.type !== 'title') {
+    agent.permissionSent = false;
+    webview?.postMessage({ type: 'agentToolPermissionClear', id: agentId });
+  }
 
   switch (result.type) {
+    case 'title': {
+      agent.label = result.title;
+      webview?.postMessage({ type: 'agentRenamed', id: agentId, label: result.title });
+      break;
+    }
+
+    case 'needs_input': {
+      cancelWaitingTimer(agentId, waitingTimers);
+      agent.isWaiting = false;
+      agent.permissionSent = true;
+      webview?.postMessage({ type: 'agentToolPermission', id: agentId });
+      break;
+    }
+
+    case 'resumed':
     case 'new_request': {
+      if (result.type === 'new_request' && result.prompt)
+        webview?.postMessage({ type: 'agentRecap', id: agentId, prompt: result.prompt });
       // A new user message was sent — agent is now active
       cancelWaitingTimer(agentId, waitingTimers);
       agent.isWaiting = false;
-      agent.hadToolsInTurn = false;
+      agent.hadToolsInTurn = true;
       webview?.postMessage({ type: 'agentStatus', id: agentId, status: 'active' });
       break;
     }

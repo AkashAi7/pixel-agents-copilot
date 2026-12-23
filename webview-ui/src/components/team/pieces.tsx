@@ -8,6 +8,7 @@ import { authorName, useTeam } from './teamContext.js';
 
 export function PullRequestCard({ taskId }: { taskId: string }) {
   const { run, pending, command } = useTeam();
+  const [changes, setChanges] = useState<string | null>(null);
   const task = run?.tasks.find((entry) => entry.id === taskId);
   if (!run || !task) return null;
   const merged = task.phase === 'done';
@@ -67,6 +68,16 @@ export function PullRequestCard({ taskId }: { taskId: string }) {
             Send back for rework
           </button>
         )}
+        {task.phase === 'review' && !task.error && (
+          <button
+            type="button"
+            className="hq-btn"
+            aria-expanded={changes !== null}
+            onClick={() => setChanges(changes === null ? '' : null)}
+          >
+            Request changes
+          </button>
+        )}
         {task.role === 'Demo producer' && (
           <button
             type="button"
@@ -98,6 +109,40 @@ export function PullRequestCard({ taskId }: { taskId: string }) {
           Check log
         </button>
       </div>
+      {changes !== null && task.phase === 'review' && !task.error && (
+        <form
+          className="hq-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            command('requestChanges', { taskId: task.id, text: changes.trim() });
+            setChanges(null);
+          }}
+        >
+          <label className="hq-field">
+            What should change?
+            <textarea
+              rows={2}
+              autoFocus
+              required
+              maxLength={2000}
+              value={changes}
+              onChange={(event) => setChanges(event.target.value)}
+            />
+          </label>
+          <p className="hq-fine">
+            Starts a new attempt from the latest merged code with your feedback.
+          </p>
+          <div className="hq-actions">
+            <button
+              type="submit"
+              className="hq-btn hq-btn-primary"
+              disabled={pending || !changes.trim()}
+            >
+              Send back
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }
@@ -287,10 +332,11 @@ export function ProposalPanel({ proposal }: { proposal: FactoryProposal }) {
 }
 
 export function GoalForm() {
-  const { pending, command } = useTeam();
+  const { state, pending, command } = useTeam();
+  const suggested = state?.suggested;
   const [goal, setGoal] = useState('');
-  const [verifyCommand, setVerify] = useState('npm test');
-  const [setupCommand, setSetup] = useState('');
+  const [verifyCommand, setVerify] = useState(suggested?.verifyCommand ?? '');
+  const [setupCommand, setSetup] = useState(suggested?.setupCommand ?? '');
   const [manual, setManual] = useState(false);
   const [taskText, setTaskText] = useState('');
   const [roles, setRoles] = useState<string[]>([]);
@@ -405,7 +451,9 @@ export function GoalForm() {
           Verification command
           <input
             aria-label="Verification command"
+            aria-describedby="hq-verify-help"
             value={verifyCommand}
+            placeholder="How to check the work"
             maxLength={2000}
             onChange={(event) => setVerify(event.target.value)}
           />
@@ -415,13 +463,16 @@ export function GoalForm() {
           <input
             aria-label="Setup command"
             value={setupCommand}
-            placeholder="npm ci"
+            placeholder="Install dependencies"
             maxLength={2000}
             onChange={(event) => setSetup(event.target.value)}
           />
         </label>
       </div>
-      <p className="hq-fine">
+      <p id="hq-verify-help" className="hq-fine">
+        {suggested?.verifyCommand
+          ? 'Detected from this repository. '
+          : 'No test command was found in this repository, so enter one. '}
         Runs on each ticket and again after merging. A failed check blocks delivery.
       </p>
       <div className="hq-actions">
@@ -530,22 +581,17 @@ export function MessageBox({
       ) : (
         <div className="hq-row">
           <div className="hq-seg" role="radiogroup" aria-label="Message type">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === 'ask'}
-              onClick={() => setMode('ask')}
-            >
-              Ask
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === 'tell'}
-              onClick={() => setMode('tell')}
-            >
-              Tell
-            </button>
+            {(['ask', 'tell'] as const).map((value) => (
+              <label key={value}>
+                <input
+                  type="radio"
+                  name="hq-message-mode"
+                  checked={mode === value}
+                  onChange={() => setMode(value)}
+                />
+                {value === 'ask' ? 'Ask' : 'Tell'}
+              </label>
+            ))}
           </div>
           {mode === 'tell' && busy && (
             <label className="hq-check">

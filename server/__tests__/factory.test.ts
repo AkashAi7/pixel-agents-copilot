@@ -504,6 +504,26 @@ describe('factory harness', () => {
     await expect(reopened.resultFiles()).rejects.toThrow('changed since verification');
   }, 60_000);
 
+  it('sends checked work back with review feedback as a new attempt', async () => {
+    const prompts: string[] = [];
+    const { service } = await fixture(async (request) => {
+      prompts.push(request.prompt);
+      return writeWorker(request);
+    });
+    await service.create({ ...draft, tasks: ['Implement left'] });
+    service.start();
+    await waitUntil(service, ['review']);
+    const { id, revision } = service.snapshot().run!.tasks[0];
+    expect(() => service.requestChanges(id, '  ')).toThrow('Feedback');
+    service.requestChanges(id, 'Use the shared helper.');
+    expect(() => service.requestChanges(id, 'Again')).toThrow('in review');
+    await waitUntil(service, ['review']);
+    const task = service.snapshot().run!.tasks[0];
+    expect(task.attempt).toBe(2);
+    expect(task.revision).not.toBe(revision);
+    expect(prompts[1]).toContain('- Use the shared helper.');
+  }, 40_000);
+
   it('does not accept worker success when the verification command fails', async () => {
     const { service } = await fixture(writeWorker, 'process.exit(7)');
     await service.create({ ...draft, tasks: ['Implement left'] });

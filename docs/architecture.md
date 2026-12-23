@@ -18,7 +18,7 @@ not chat-window automation.
 | `src/factory/process.ts`             | Argument-based Git/CLI execution, streamed output, command logs, timeouts and process cancellation                                                                                              |
 | `src/factory/controller.ts`          | Trusted-workspace checks, VS Code approval dialogs, typed state messages, evidence and result-file navigation                                                                                   |
 | `webview-ui/src/components/team/`    | Team HQ: agent roster and direct chats, ticket pipeline, working folders, plan and local merge review                                                                                           |
-| `webview-ui/src/hooks/useFactory.ts` | Factory event subscription and managed office characters                                                                                                                                        |
+| `webview-ui/src/hooks/useFactory.ts` | Factory event subscription                                                                                                                                                                      |
 
 Planning precedes execution: `plan` runs a read-only Copilot session (`--deny-tool=write`,
 `shell`, `url`) that returns tasks with roles, earlier-index dependencies, rationale and
@@ -59,8 +59,8 @@ Pixel Agents is a VS Code extension with three main layers:
 │  src/  —  agentManager, fileWatcher, assetLoader, etc.     │
 │                          │  postMessage / onDidReceiveMessage│
 │  ┌────────────────────────▼────────────────────────────┐    │
-│  │  Webview (React + Canvas)                           │    │
-│  │  webview-ui/src/  —  game loop, renderer, editor    │    │
+│  │  Webview (React)                                    │    │
+│  │  webview-ui/src/  —  Team HQ, dialogs, hooks        │    │
 │  └─────────────────────────────────────────────────────┘    │
 │                                                             │
 │  server/  —  Standalone HTTP server (hook events)          │
@@ -74,19 +74,25 @@ Pixel Agents is a VS Code extension with three main layers:
 
 Runs in the VS Code extension host process (Node.js). It has access to the full VS Code API and the file system.
 
-| File                         | Responsibility                                                                               |
-| ---------------------------- | -------------------------------------------------------------------------------------------- |
-| `extension.ts`               | Entry point — `activate()` / `deactivate()`                                                  |
-| `PixelAgentsViewProvider.ts` | `WebviewViewProvider`: holds the webview, dispatches messages, starts the server             |
-| `agentManager.ts`            | Terminal lifecycle — create, restore, remove agents; `workspaceState` persistence            |
-| `fileWatcher.ts`             | Polls JSONL files every 500 ms; partial-line buffering; `/clear` detection                   |
-| `transcriptParser.ts`        | Parses JSONL records (tool_use / tool_result / turn_duration); emits webview messages        |
-| `timerManager.ts`            | Heuristic idle/permission timers for agents that don't emit hook events                      |
-| `assetLoader.ts`             | Reads PNGs and `furniture-catalog.json`; builds the in-memory sprite catalog                 |
-| `layoutPersistence.ts`       | Reads/writes `~/.pixel-agents/layout.json`; atomic writes; cross-window `fs.watch` + polling |
-| `configPersistence.ts`       | Reads/writes `~/.pixel-agents/config.json`; stores external asset directory paths            |
-| `constants.ts`               | Extension-only magic numbers and strings                                                     |
-| `types.ts`                   | Shared interfaces (`AgentState`, `PersistedAgent`)                                           |
+| File                         | Responsibility                                                                          |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `extension.ts`               | Entry point — `activate()` / `deactivate()`                                             |
+| `PixelAgentsViewProvider.ts` | `WebviewViewProvider`: holds the webview, dispatches messages, starts the server        |
+| `liveFeed.ts`                | Owns the state of every live session and announces changes                              |
+| `attention.ts`               | Status bar item, notifications and the Go to Agent picker                               |
+| `recap.ts`                   | Reads the last request, reply and changed files from transcripts                        |
+| `agentManager.ts`            | Terminal lifecycle — create, restore, remove agents; `workspaceState` persistence       |
+| `fileWatcher.ts`             | Polls JSONL files every 500 ms; partial-line buffering; `/clear` detection              |
+| `transcriptParser.ts`        | Parses JSONL records (tool_use / tool_result / turn_duration); reports changes          |
+| `timerManager.ts`            | Heuristic idle/permission timers for agents that don't emit hook events                 |
+| `launchCommand.ts`           | Builds the Claude command line; passes the task through an environment variable         |
+| `copilotFileWatcher.ts`      | Finds and follows Copilot conversations, scoped to this workspace unless told otherwise |
+| `copilotTranscriptParser.ts` | Reads Copilot tool calls, turn state and titles                                         |
+| `copilotEvents.ts`           | Reads sessions of the Copilot agent (newer VS Code chats and the CLI)                   |
+| `assetLoader.ts`             | Decodes the character sprite sheets                                                     |
+| `configPersistence.ts`       | Reads `~/.pixel-agents/config.json` for extra character sprite directories              |
+| `constants.ts`               | Extension-only magic numbers and strings                                                |
+| `types.ts`                   | Shared interfaces (`AgentState`, `PersistedAgent`)                                      |
 
 ### Standalone server (`server/src/`)
 
@@ -105,43 +111,27 @@ The server starts regardless of whether hooks are enabled. Hook **installation**
 
 A React dashboard with canvas-based pixel avatars. It communicates with the extension host exclusively via `postMessage`.
 
-| File / Directory     | Responsibility                                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `App.tsx`            | Composition root — wires hooks, Team HQ, session settings and agent creation                                         |
-| `hooks/`             | `useExtensionMessages` (agent/tool state), `useEditorActions` (editor state), `useEditorKeyboard`                    |
-| `office/engine/`     | Game loop (`gameLoop.ts`), renderer (`renderer.ts`), character FSM (`characters.ts`), world state (`officeState.ts`) |
-| `office/layout/`     | `layoutSerializer.ts`, `tileMap.ts`, `furnitureCatalog.ts`                                                           |
-| `office/editor/`     | `editorActions.ts` (pure layout ops), `editorState.ts` (imperative state), `EditorToolbar.tsx`                       |
-| `office/sprites/`    | `spriteData.ts` (pixel data), `spriteCache.ts` (offscreen canvas cache)                                              |
-| `office/colorize.ts` | Dual-mode colorization: Photoshop-style (floors) and HSL-shift (furniture/characters)                                |
-| `constants.ts`       | All webview magic numbers and strings                                                                                |
+| File / Directory      | Responsibility                                                       |
+| --------------------- | -------------------------------------------------------------------- |
+| `App.tsx`             | Composition root — wires hooks, Team HQ, settings and agent creation |
+| `hooks/useLiveAgents` | Live session state and user settings from the extension host         |
+| `hooks/useFactory`    | Delivery run state and commands                                      |
+| `components/team/`    | Team HQ, the shared dialog, and the Add agent dialog                 |
+| `characterSprites.ts` | Holds decoded sprites for `PixelAvatar`                              |
 
 ---
 
 ## Agent Lifecycle
 
-```
-User clicks "+ Agent"
-        │
-        ▼
-agentManager.launchAgent()
-  → opens VS Code terminal running `claude --session-id <uuid>`
-  → sends `agentCreated` to webview (character spawns)
-  → polls 1 s for <uuid>.jsonl to appear
-        │
-        ▼ file found
-fileWatcher starts polling every 500 ms
-        │
-        ▼ new JSONL lines
-transcriptParser.parseLine()
-  → tool_use  → `agentToolStart` to webview
-  → tool_result → `agentToolDone` to webview (300 ms delay)
-  → turn_duration → `agentStatus: 'idle'` to webview
-        │
-        ▼ terminal closed
-agentManager.removeAgent()
-  → sends `agentClosed` to webview (character despawns)
-```
+1. **Start** — the Add agent dialog sends `launchAgent`. The host opens a Copilot chat, or a
+   terminal for Claude Code or a custom command, and answers with `agentLaunchResult`. The dialog
+   stays open with the user's input until it succeeds.
+2. **Appear** — the watcher reports `agentCreated`, then a status such as `starting`. For Claude Code the host polls for
+   `<uuid>.jsonl`; after 20 seconds without one the card asks the user to check the terminal, unless the CLI is running and simply has no task yet.
+3. **Follow** — new transcript lines become `agentToolStart`, `agentToolDone` and `agentStatus`.
+   Terminal shell-execution events report when the agent's own process ends, including a missing CLI.
+4. **Leave** — closing the terminal, or hiding an observed session, sends `agentClosed`. A quiet
+   agent is never treated as a dead one.
 
 ### Project-hash → JSONL path
 
@@ -155,45 +145,49 @@ where `<project-hash>` is the workspace path with `:`, `\`, and `/` replaced by 
 
 ---
 
+## Session State
+
+Watchers report changes such as `agentCreated`, `agentStatus` and `agentToolStart` to
+`src/liveFeed.ts`. It applies them with the reducer in `shared/liveAgents.ts` and is the only
+owner of session state. The webview, status bar, badge and notifications all read from it, so they
+work whether or not the panel is open. Monitoring starts on `onStartupFinished`.
+
+A change marked `replay` describes something that was already true, such as state restored after a
+reload, so it never notifies.
+
+---
+
 ## Extension ↔ Webview Message Protocol
 
 All messages are plain JSON objects passed via `webview.postMessage()` (extension→webview) and `vscode.postMessage()` (webview→extension). The `type` field distinguishes messages.
 
 ### Extension → Webview
 
-| `type`                            | Payload                                                         | Description                                                           |
-| --------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `agentCreated`                    | `{ id, terminalName, palette, hueShift, seatId? }`              | New agent spawned                                                     |
-| `agentClosed`                     | `{ id }`                                                        | Agent terminal closed                                                 |
-| `existingAgents`                  | `{ agents: AgentState[] }`                                      | Sent on webview ready — restores persisted agents                     |
-| `focusAgent`                      | `{ id }`                                                        | Terminal focused in VS Code                                           |
-| `messageAgent`                    | `{ id, text }`                                                  | Sends a message to the agent's terminal or opens Copilot Chat with it |
-| `agentToolStart`                  | `{ agentId, toolId, toolName, isSubagent, parentId? }`          | Tool call started                                                     |
-| `agentToolDone`                   | `{ agentId, toolId }`                                           | Tool call finished                                                    |
-| `agentToolClear`                  | `{ agentId }`                                                   | All tool state cleared (e.g. on `/clear`)                             |
-| `agentStatus`                     | `{ agentId, status: 'idle'\|'waiting'\|'thinking' }`            | Agent status changed                                                  |
-| `layoutLoaded`                    | `{ layout: OfficeLayout }`                                      | Office layout data                                                    |
-| `furnitureAssetsLoaded`           | `{ catalog, sprites }`                                          | Furniture catalog + sprite data                                       |
-| `floorTilesLoaded`                | `{ tiles }`                                                     | Floor tile sprites                                                    |
-| `wallTilesLoaded`                 | `{ tiles }`                                                     | Wall tile sprites                                                     |
-| `characterSpritesLoaded`          | `{ sprites }`                                                   | 6 pre-colored character sprite sets                                   |
-| `settingsLoaded`                  | `{ soundEnabled, externalAssetDirectories, alwaysShowOverlay }` | User preferences                                                      |
-| `externalAssetDirectoriesUpdated` | `{ dirs: string[] }`                                            | After directory add/remove                                            |
+| `type`                   | Payload                                                               | Description                                                             |
+| ------------------------ | --------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `agents`                 | `{ agents: LiveAgent[] }`                                             | Complete session list, sent on every change. See `shared/liveAgents.ts` |
+| `chime`                  | `{ kind }`                                                            | A session needs you (`attention`) or finished (`done`)                  |
+| `selectAgent`            | `{ id }`                                                              | Show one session in the drawer                                          |
+| `addAgent`               | —                                                                     | Open the Add agent dialog                                               |
+| `agentLaunchResult`      | `{ requestId, error? }`                                               | Outcome of `launchAgent`                                                |
+| `characterSpritesLoaded` | `{ characters }`                                                      | Decoded character sprites                                               |
+| `settingsLoaded`         | `{ soundEnabled?, watchAllSessions?, hooksEnabled?, notifications? }` | User preferences, also sent when a change could not be applied          |
+| `factoryState`           | `FactoryMessage`                                                      | Delivery run state                                                      |
 
 ### Webview → Extension
 
-| `type`                         | Payload                             | Description                                      |
-| ------------------------------ | ----------------------------------- | ------------------------------------------------ |
-| `openClaude`                   | `{ skipPermissions?: boolean }`     | User clicked "+ Agent"                           |
-| `focusTerminal`                | `{ id }`                            | User clicked a character                         |
-| `messageAgent`                 | `{ id, text }`                      | User sent a message from an individual HQ drawer |
-| `saveLayout`                   | `{ layout: OfficeLayout }`          | Layout editor saved                              |
-| `saveAgentSeats`               | `{ seats: Record<number, string> }` | Agent seat assignments updated                   |
-| `exportLayout`                 | `{ layout: OfficeLayout }`          | User clicked Export in Settings                  |
-| `importLayout`                 | —                                   | User clicked Import in Settings                  |
-| `setSoundEnabled`              | `{ enabled: boolean }`              | Sound toggle changed                             |
-| `addExternalAssetDirectory`    | —                                   | User clicked Add Asset Directory                 |
-| `removeExternalAssetDirectory` | `{ path: string }`                  | User removed a directory                         |
+| `type`                                                        | Payload                                         | Description                                                 |
+| ------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------- |
+| `webviewReady`                                                | —                                               | The panel can receive messages                              |
+| `launchAgent`                                                 | `{ requestId, target, task?, command?, name? }` | `target` is `copilot`, `claude` or `custom`                 |
+| `focusAgent`                                                  | `{ id }`                                        | Open the session's chat or terminal                         |
+| `messageAgent`                                                | `{ id, text }`                                  | Send text to a running terminal agent                       |
+| `closeAgent`                                                  | `{ id }`                                        | Hide a session, or close its terminal after a prompt        |
+| `setSoundEnabled` / `setWatchAllSessions` / `setHooksEnabled` | `{ enabled }`                                   | Settings                                                    |
+| `setNotifications`                                            | `{ level }`                                     | `needsYou`, `all` or `off`                                  |
+| `openFile`                                                    | `{ id, path }`                                  | Open a file the session changed, as a diff when Git has one |
+| `openSessionsFolder`                                          | —                                               | Reveal the Copilot or Claude Code transcripts               |
+| `factoryCommand`                                              | `{ action, … }`                                 | Delivery commands handled by `factory/controller`           |
 
 ---
 
@@ -209,36 +203,18 @@ Claude Code's JSONL format does not have a definitive "agent idle" event. Pixel 
 
 ### Permission detection
 
-When an agent (or its sub-agent) calls a non-exempt tool and no new data arrives within 5 s, a permission bubble appears. Sub-agent permission state propagates to the parent agent.
+When an agent (or its sub-agent) calls a non-exempt tool and no new data arrives within 5 s, its card shows **Needs your approval**. Copilot reports this state directly.
 
 ---
 
 ## Persistence
 
-| Data                                       | Location                                      | Scope                                 |
-| ------------------------------------------ | --------------------------------------------- | ------------------------------------- |
-| Agent list (id, palette, hueShift, seatId) | `workspaceState` key `pixel-agents.agents`    | Per VS Code workspace                 |
-| Office layout                              | `~/.pixel-agents/layout.json`                 | User-level, shared across all windows |
-| Config (external asset dirs)               | `~/.pixel-agents/config.json`                 | User-level, shared across all windows |
-| Sound enabled                              | `globalState` key `pixel-agents.soundEnabled` | User-level                            |
-
-Layout writes are atomic: written to a `.tmp` file first, then renamed. A hybrid `fs.watch` + 2 s polling watcher detects cross-window changes and pushes `layoutLoaded` to the webview — skipped if the editor has unsaved changes.
-
----
-
-## Asset Load Order
-
-Assets are loaded sequentially on webview ready:
-
-```
-characterSpritesLoaded
-    → floorTilesLoaded
-        → wallTilesLoaded
-            → furnitureAssetsLoaded   (catalog built synchronously)
-                → layoutLoaded
-```
-
-The layout is loaded last because it references furniture IDs that must already be in the catalog.
+| Data                                    | Location                                   | Scope                 |
+| --------------------------------------- | ------------------------------------------ | --------------------- |
+| Agent list                              | `workspaceState` key `pixel-agents.agents` | Per VS Code workspace |
+| Sound, session scope and hooks settings | `globalState` keys `pixel-agents.*`        | User-level            |
+| Extra character sprite directories      | `~/.pixel-agents/config.json`              | User-level            |
+| Delivery runs                           | `<git-common-dir>/pixel-factory/`          | Per repository        |
 
 ---
 

@@ -1,7 +1,7 @@
 .vscode/**
 .vscode-test/**
 .tsupgrader/**
-.squad/**
+docs/**
 .husky/**
 out/**
 **/node_modules/**
@@ -26,3 +26,15 @@ playwright-report/**
 test-results/**
 e2e/**
 *.vsix
+server/**
+eslint-rules/**
+knip.json
+.prettierignore
+.prettierrc.json
+.nvmrc
+.editorconfig
+.gitattributes
+.gitleaks.toml
+.git-blame-ignore-revs
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md

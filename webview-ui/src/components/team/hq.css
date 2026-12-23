@@ -1,17 +1,17 @@
-/* Team HQ — the pixel team at their desks. Sized for VS Code's short bottom panel. */
+/* Team HQ. Sized for VS Code's short bottom panel; neutrals follow the active color theme. */
 
 .hq-root,
-.hq-settings {
-  --bg: #10151b;
-  --surface: #171e27;
-  --raised: #222e3b;
-  --line: #2e3a48;
-  --line-strong: #495c70;
-  --text: #f1f5fa;
-  --muted: #bac7d7;
-  --faint: #97aabe;
+.hq-dialog {
+  --bg: var(--vscode-panel-background, #10151b);
+  --text: var(--vscode-foreground, #f1f5fa);
+  --surface: color-mix(in srgb, var(--text) 4%, var(--bg));
+  --raised: color-mix(in srgb, var(--text) 9%, var(--bg));
+  --line: color-mix(in srgb, var(--text) 16%, var(--bg));
+  --line-strong: color-mix(in srgb, var(--text) 34%, var(--bg));
+  --muted: color-mix(in srgb, var(--text) 82%, var(--bg));
+  --faint: color-mix(in srgb, var(--text) 70%, var(--bg));
   --accent: #66dfc4;
-  --accent-soft: #173532;
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, var(--bg));
   --blue: #4aa3ff;
   --purple: #b493ff;
   --amber: #f0b429;
@@ -25,36 +25,109 @@
   color-scheme: dark;
 }
 
-.hq-settings {
+:is(.vscode-light, .vscode-high-contrast-light) :is(.hq-root, .hq-dialog) {
+  --accent: #0b6e5c;
+  --blue: #0a5cad;
+  --purple: #6b3fc4;
+  --amber: #855600;
+  --red: #b3242d;
+  --green: #22702c;
+  color-scheme: light;
+}
+
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.hq-root, .hq-dialog) {
+  --line: var(--vscode-contrastBorder);
+  --line-strong: var(--vscode-contrastBorder);
+  --muted: var(--text);
+  --faint: var(--text);
+}
+
+.hq-dialog {
   margin: auto;
-  padding: 0 16px 16px;
-  width: min(360px, 94vw);
-  max-height: 94vh;
+  padding: 0;
+  width: min(440px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
   background: var(--surface);
   border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border-radius: 8px;
   overflow: auto;
 }
 
-.hq-settings::backdrop {
+.hq-dialog::backdrop {
   background: rgb(0 0 0 / 55%);
 }
 
-.hq-settings .hq-drawer-head {
-  padding: 12px 0;
+.hq-dialog .hq-drawer-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
 }
 
-.hq-settings label {
+.hq-form {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hq-dialog .hq-form {
+  padding: 12px 16px 0;
+}
+
+.hq-options {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.hq-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   cursor: pointer;
 }
 
-.hq-settings .hq-btn {
-  margin-top: 8px;
-  width: 100%;
+.hq-option:hover {
+  background: var(--raised);
+}
+
+.hq-option:has([type='radio']:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.hq-option input {
+  margin: 3px 0 0;
+}
+
+.hq-option strong,
+.hq-option small {
+  display: block;
+}
+
+.hq-option strong {
+  font-weight: 600;
+}
+
+.hq-option small {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.hq-dialog-actions {
+  position: sticky;
+  bottom: 0;
+  justify-content: flex-end;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
 }
 
 .hq-root {
@@ -66,17 +139,13 @@
   overflow: hidden;
 }
 
-.hq-settings *:focus-visible,
+.hq-dialog *:focus-visible,
 .hq-root *:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
-.hq-root h1,
-.hq-root h2,
-.hq-root p,
-.hq-root dl,
-.hq-root dd {
+:is(.hq-root, .hq-dialog) :is(h1, h2, h3, p, dl, dd) {
   margin: 0;
 }
 
@@ -151,7 +220,7 @@
   width: 10px;
   height: 10px;
   background: var(--accent);
-  box-shadow: 3px 3px 0 #32796d;
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--accent) 50%, var(--bg));
 }
 
 .hq-header h1 {
@@ -289,7 +358,7 @@
 }
 
 .hq-btn-primary:hover:not(:disabled) {
-  background: #93efdb;
+  background: color-mix(in srgb, var(--accent) 85%, var(--text));
 }
 
 .hq-btn-ghost {
@@ -421,7 +490,7 @@
   margin-right: 6px;
   background: currentColor;
   vertical-align: middle;
-  animation: pixel-pulse 1.2s steps(2) infinite;
+  animation: hq-pulse 1.2s steps(2) infinite;
 }
 
 .hq-seg {
@@ -429,8 +498,8 @@
   gap: 2px;
 }
 
-.hq-seg [role='radio'] {
-  font: inherit;
+.hq-seg label {
+  position: relative;
   font-size: 11px;
   padding: 1px 10px;
   background: var(--raised);
@@ -439,15 +508,27 @@
   cursor: pointer;
 }
 
-.hq-seg [aria-checked='true'] {
+.hq-seg label:has(:checked) {
   background: var(--accent-soft);
   color: var(--text);
   border-color: var(--accent);
 }
 
-.hq-root input:not([type='checkbox']),
-.hq-root textarea,
-.hq-root select {
+.hq-seg label:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.hq-seg input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+:where(.hq-root, .hq-dialog)
+  :where(input:not([type='checkbox'], [type='radio']), textarea, select) {
   font: inherit;
   font-size: 12px;
   color: var(--text);
@@ -459,14 +540,8 @@
   width: 100%;
 }
 
-.hq-root textarea {
+:is(.hq-root, .hq-dialog) textarea {
   resize: none;
-}
-
-.hq-root input:focus,
-.hq-root textarea:focus {
-  border-color: var(--accent);
-  outline: none;
 }
 
 /* ── Body ───────────────────────────────────────── */
@@ -496,6 +571,11 @@
   background: var(--bg);
   padding: 16px;
   gap: 12px;
+}
+
+.hq-section {
+  display: grid;
+  gap: 8px;
 }
 
 .hq-roster,
@@ -549,9 +629,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding-bottom: 10px;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--line);
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 .hq-streams .hq-kicker {
@@ -724,19 +803,19 @@
   text-align: left;
 }
 
-.hq-desk[data-state='needs'] .hq-bubble {
+[data-state='needs'] .hq-bubble {
   color: var(--amber);
 }
 
-.hq-desk[data-state='busy'] .hq-bubble {
+[data-state='busy'] .hq-bubble {
   color: var(--blue);
 }
 
-.hq-desk[data-state='checks'] .hq-bubble {
+[data-state='checks'] .hq-bubble {
   color: var(--purple);
 }
 
-.hq-desk[data-state='done'] .hq-bubble {
+[data-state='done'] .hq-bubble {
   color: var(--green);
 }
 
@@ -757,7 +836,7 @@
 
 .hq-sprite .hq-face {
   width: auto;
-  height: auto;
+  height: 100%;
   background: none;
   border: none;
 }
@@ -800,24 +879,24 @@
   width: 7px;
   height: 7px;
   flex: none;
-  background: #6b6b80;
+  background: var(--faint);
 }
 
-.hq-desk[data-state='busy'] .hq-lamp {
+[data-state='busy'] .hq-lamp {
   background: var(--blue);
-  animation: pixel-pulse 1.2s steps(2) infinite;
+  animation: hq-pulse 1.2s steps(2) infinite;
 }
 
-.hq-desk[data-state='checks'] .hq-lamp {
+[data-state='checks'] .hq-lamp {
   background: var(--purple);
-  animation: pixel-pulse 1.2s steps(2) infinite;
+  animation: hq-pulse 1.2s steps(2) infinite;
 }
 
-.hq-desk[data-state='needs'] .hq-lamp {
+[data-state='needs'] .hq-lamp {
   background: var(--amber);
 }
 
-.hq-desk[data-state='done'] .hq-lamp {
+[data-state='done'] .hq-lamp {
   background: var(--green);
 }
 
@@ -990,14 +1069,13 @@
 .hq-face-ci,
 .hq-face-you {
   align-items: center;
-  font-family: var(--font-pixel);
   font-size: 8px;
 }
 
 .hq-face-ci {
-  color: #0b0b14;
+  color: var(--bg);
   background: var(--green);
-  border-color: #4fa85a;
+  border-color: var(--green);
 }
 
 .hq-face-you {
@@ -1282,6 +1360,32 @@
   white-space: nowrap;
 }
 
+.hq-quote {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-left: 10px;
+  border-left: 2px solid var(--line-strong);
+}
+
+.hq-filelist {
+  display: grid;
+  gap: 4px;
+}
+
+.hq-filelist .hq-link {
+  font-family: var(--font-mono);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.hq-live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .hq-tools {
   display: flex;
   flex-direction: column;
@@ -1444,7 +1548,7 @@
       color 140ms ease;
   }
   .hq-drawer-body,
-  .hq-settings[open] {
+  .hq-dialog[open] {
     animation: hq-enter 150ms ease-out;
   }
   .hq-root[data-narrow] .hq-body {

@@ -8,18 +8,8 @@ import { ENGINEER_MEMBERS, FACTORY_MEMBERS } from '../../../../shared/factory.js
 
 export type Command = (action: string, payload?: Record<string, unknown>) => void;
 
-export interface ObservedAgent {
-  id: number;
-  name: string;
-  kind: string;
-  source?: string;
-  external?: boolean;
-  workingDirectory?: string;
-  palette: number;
-  hueShift: number;
-  status?: string;
-  tools: Array<{ toolId: string; status: string; done: boolean; permissionWait?: boolean }>;
-}
+export const LEAD_PALETTE = 2;
+export const workerPalette = (worker: number) => worker - 1;
 
 export const LEAD = { name: 'Tech Lead', role: 'plans & splits work' };
 export const ENGINEERS: Record<number, { name: string; role: string }> = Object.fromEntries(

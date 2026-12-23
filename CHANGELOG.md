@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.13.0
+
+### Changed
+
+- **Add agent** no longer asks for a team room. Pick Copilot Chat, Claude Code or a custom command, optionally with a task. The dialog stays open and explains itself if something fails.
+- Live sessions have their own section, readable names (Copilot chats use their title) and plain-language status.
+- Copilot chats from other workspaces are hidden unless you turn on **Show sessions from all workspaces**.
+- Team HQ and its dialogs follow light, dark and high contrast themes.
+- Goals suggest the test and setup commands found in your repository instead of assuming npm.
+
+### Added
+
+- Sessions are followed from the moment VS Code starts, without opening the panel first.
+- A status bar item, a badge on the panel and optional notifications tell you when an agent needs you. Choose how much with `pixelAgents.notifications`.
+- **Go to Agent…** (`Ctrl+K A`, or `Cmd+K A` on macOS) and **Add Agent…** in the Command Palette.
+- Selecting a session shows your last request, its latest reply and the files it changed. Select a file to see its diff.
+- Newer Copilot chats and Copilot CLI sessions, which VS Code now stores in `~/.copilot/session-state`. They were previously invisible.
+- **Request changes** on any ticket in review.
+- **Hide from HQ** and **Close terminal…** for live sessions.
+
+### Fixed
+
+- Custom agents were saved but never started.
+- Reopening the panel could close the terminal of an agent that was waiting for you.
+- A Claude Code task could be typed before the CLI was ready, with stray quotes. A missing CLI looked like an idle agent.
+- **Open** on a notification showed the panel but not the agent if the panel had been opened and hidden before.
+- A Copilot update could be lost if it was read while still being written.
+- Copilot sessions stopped updating after a reload and did not return after being idle.
+- Re-planning hid its progress, and cancelling a plan lost the goal you typed.
+
+### Security
+
+- Updated build and test dependencies with known vulnerabilities.
+- The panel has a content security policy and can only load files that ship with the extension.
+
+### Removed
+
+- The office engine, layout editor, furniture, team rooms and the layout export command. Your saved `~/.pixel-agents/layout.json` is left untouched.
+- Squad integration, which grouped agents into rooms. Pixel Agents no longer writes to `.squad`; existing folders are left untouched.
+
 ## v1.2.0
 
 ### Features

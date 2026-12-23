@@ -94,17 +94,3 @@ export async function playPermissionSound(): Promise<void> {
     // Audio may not be available
   }
 }
-
-/** Call from any user-gesture handler to ensure AudioContext is unlocked */
-export function unlockAudio(): void {
-  try {
-    if (!audioCtx) {
-      audioCtx = new AudioContext();
-    }
-    if (audioCtx.state === 'suspended') {
-      audioCtx.resume();
-    }
-  } catch {
-    // ignore
-  }
-}

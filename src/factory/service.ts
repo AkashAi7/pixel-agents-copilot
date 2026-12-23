@@ -32,7 +32,9 @@ import {
   specialistBrief,
   SPECIALISTS,
 } from '../../shared/factory.js';
+import { ownSessions } from './ownSessions.js';
 import { git, runProcess } from './process.js';
+import { detectProjectCommands } from './projectCommands.js';
 import { FactoryStore } from './store.js';
 
 export interface WorkerRequest {
@@ -117,7 +119,8 @@ async function runCopilot(
   let reply = '';
   const consume = (line: string) => {
     const event = readCopilotEvent(line);
-    if (event?.kind === 'message') reply = event.text;
+    if (event?.kind === 'session') ownSessions.add(event.text);
+    else if (event?.kind === 'message') reply = event.text;
     else if (event?.kind === 'tool') onActivity?.(event.text);
   };
   const result = await runProcess(
@@ -230,7 +233,12 @@ export class FactoryService {
       'rev-parse',
       '--path-format=absolute',
       '--git-common-dir',
-    ]);
+    ]).catch((error: unknown) => {
+      if (!/not a git repository/i.test(String(error))) throw error;
+      throw new Error(
+        'This folder is not a Git repository. Open one, or run git init here, to plan and deliver goals. Live sessions work either way.',
+      );
+    });
     return new FactoryService(
       repository,
       new FactoryStore(path.join(common, 'pixel-factory')),
@@ -283,6 +291,7 @@ export class FactoryService {
       workerTools:
         this.approvals && this.approvals.runId === state.run?.id ? [...this.approvals.tools] : [],
       directories: { repository: this.repository, storage: this.store.directory },
+      ...(state.run ? {} : { suggested: detectProjectCommands(this.repository) }),
       planning: this.planning && {
         ...this.planning,
         ...(this.activity.has('planner') ? { activity: this.activity.get('planner')!.text } : {}),
@@ -578,6 +587,18 @@ export class FactoryService {
     if (!task || (task.phase !== 'failed' && !(task.phase === 'review' && task.error))) {
       throw new Error('Only failed tasks or failed integrations can be retried.');
     }
+    this.requeue(taskId);
+    this.pump();
+  }
+
+  /** Sends checked but unmerged work back for another attempt with the reviewer's feedback. */
+  requestChanges(taskId: string, feedback: string): void {
+    const body = feedback.trim();
+    if (!body || body.length > 2000) throw new Error('Feedback must contain 1-2000 characters.');
+    if (this.integrating) throw new Error('Wait for the current merge before requesting changes.');
+    if (this.task(this.requireRun(), taskId).phase !== 'review')
+      throw new Error('Only a ticket in review can be sent back.');
+    this.thread(taskId, { from: 'human', kind: 'steer', text: body, delivered: false });
     this.requeue(taskId);
     this.pump();
   }

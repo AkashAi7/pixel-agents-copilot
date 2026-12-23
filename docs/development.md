@@ -16,8 +16,8 @@ Everything you need to build, run, test, and contribute to Pixel Agents.
 ## Setup
 
 ```bash
-git clone https://github.com/pablodelucca/pixel-agents.git
-cd pixel-agents
+git clone https://github.com/AkashAi7/pixel-agents-copilot.git
+cd pixel-agents-copilot
 
 # Install all dependencies
 npm install
@@ -44,11 +44,10 @@ pixel-agents/
 │   ├── src/
 │   └── __tests__/
 ├── shared/                Code shared between extension + server
-│   └── assets/            Asset loading utilities (loader, PNG decoder, etc.)
+│   └── assets/            Character sprite decoding
 ├── webview-ui/            React + TypeScript frontend (separate Vite project)
 │   ├── src/
-│   └── public/assets/     Sprites, furniture manifests, default layout
-├── scripts/               Asset extraction and generation tools
+│   └── public/assets/     Character sprite sheets
 ├── e2e/                   Playwright end-to-end test suite
 ├── eslint-rules/          Custom ESLint rules enforced project-wide
 ├── esbuild.js             Extension + hook bundler configuration
@@ -217,14 +216,13 @@ Pixel Agents uses a strict pixel art aesthetic. All UI components must follow th
 | `pixel-shadow`     | Webview             | Box shadows must use `var(--pixel-shadow)` or `2px 2px 0px`                      |
 | `pixel-font`       | Webview             | Inline font families must reference FS Pixel Sans; prefer inheriting the UI font |
 
-Text uses VS Code's UI font and a 13px base scale (defined in `webview-ui/src/index.css`) for readability; FS Pixel Sans is reserved for small decorative accents via the `font-pixel` class.
+Team HQ styles live in `webview-ui/src/components/team/hq.css`. Neutrals are mixed from VS Code's own
+foreground and panel background so every theme works; only the accent and status colors are fixed, with
+separate values for light themes. Use the tokens at the top of that file rather than literal colors.
 
-Design rules:
-
-- Sharp corners — `border-radius: 0`
-- Solid backgrounds with `2px solid` borders
-- Hard drop shadow: `2px 2px 0px #0a0a14` (no blur)
-- Use `var(--pixel-bg)`, `var(--pixel-border)`, `var(--pixel-accent)`, etc.
+- Reuse `Dialog` for modals: it provides focus handling, Escape, and scrolling in short panels
+- Never rely on color alone; pair it with text
+- Check light, dark and high contrast, at 320 px wide and 230 px tall
 
 ---
 
@@ -232,8 +230,6 @@ Design rules:
 
 - **Extension ↔ Webview**: `postMessage` — see [architecture.md](architecture.md#extension--webview-message-protocol)
 - **Agent status tracking**: JSONL polling + `turn_duration` events + optional hook IPC — see [architecture.md](architecture.md#status--idle-detection)
-- **Asset loading order**: characters → floors → walls → furniture → layout — see [architecture.md](architecture.md#asset-load-order)
-- **Layout persistence**: `~/.pixel-agents/layout.json` shared across VS Code windows
 
 ---
 
@@ -246,17 +242,17 @@ Design rules:
 ## Adding a Webview Message Type
 
 1. Add the handler in `PixelAgentsViewProvider.ts` `_view.webview.onDidReceiveMessage`
-2. Handle the incoming message in `webview-ui/src/hooks/useExtensionMessages.ts`
+2. Handle the incoming message in `webview-ui/src/hooks/useLiveAgents.ts`
 3. For extension-to-webview messages: call `this._view.webview.postMessage(...)` in the provider and add a handler in the webview's message listener
 
 ---
 
 ## Releasing
 
-The publish workflow (`.github/workflows/publish.yml`) automates releases to both the VS Code Marketplace and Open VSX. Trigger it by creating a GitHub release tag (e.g. `v1.3.0`).
+1. Update `version` in `package.json` (and its lockfile) and add a matching `## vX.Y.Z` section to `CHANGELOG.md`.
+2. Merge to `main`, then push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
-To update the bundled default layout:
-
-1. Prepare a saved layout in `~/.pixel-agents/layout.json` for the legacy character engine
-2. Run **Pixel Agents: Export Layout as Default** from the command palette
-3. Rebuild: `npm run build`
+`.github/workflows/release.yml` checks that the tag matches the manifest, builds and tests the
+extension, and attaches the VSIX to a GitHub release with that changelog section as its notes. It
+also publishes to the VS Code Marketplace or Open VSX when the `VSCE_PAT` or `OVSX_PAT` repository
+secret is set.

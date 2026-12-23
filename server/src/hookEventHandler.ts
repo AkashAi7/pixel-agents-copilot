@@ -1,6 +1,4 @@
-// TODO(Standalone version): Replace vscode.Webview with MessageSender interface from core/src/messages.ts
-import type * as vscode from 'vscode';
-
+import type { MessageSink } from '../../src/liveFeed.js';
 // TODO(Standalone version): Move timerManager and types to server/src/ to eliminate cross-boundary imports
 import { cancelPermissionTimer, cancelWaitingTimer } from '../../src/timerManager.js';
 import type { AgentState } from '../../src/types.js';
@@ -42,7 +40,7 @@ export class HookEventHandler {
     private agents: Map<number, AgentState>,
     private waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
     private permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
-    private getWebview: () => vscode.Webview | undefined,
+    private getWebview: () => MessageSink | undefined,
   ) {}
 
   /** Register an agent for hook event routing. Flushes any buffered events for this session. */
@@ -103,7 +101,7 @@ export class HookEventHandler {
   private handlePermissionRequest(
     agent: AgentState,
     agentId: number,
-    webview: vscode.Webview | undefined,
+    webview: MessageSink | undefined,
   ): void {
     cancelPermissionTimer(agentId, this.permissionTimers);
     agent.permissionSent = true;
@@ -126,7 +124,7 @@ export class HookEventHandler {
     event: HookEvent,
     agent: AgentState,
     agentId: number,
-    webview: vscode.Webview | undefined,
+    webview: MessageSink | undefined,
   ): void {
     if (event.notification_type === 'permission_prompt') {
       cancelPermissionTimer(agentId, this.permissionTimers);
@@ -149,11 +147,7 @@ export class HookEventHandler {
   }
 
   /** Handle Stop: Claude finished responding, mark agent as waiting. */
-  private handleStop(
-    agent: AgentState,
-    agentId: number,
-    webview: vscode.Webview | undefined,
-  ): void {
+  private handleStop(agent: AgentState, agentId: number, webview: MessageSink | undefined): void {
     this.markAgentWaiting(agent, agentId, webview);
   }
 
@@ -165,7 +159,7 @@ export class HookEventHandler {
   private markAgentWaiting(
     agent: AgentState,
     agentId: number,
-    webview: vscode.Webview | undefined,
+    webview: MessageSink | undefined,
   ): void {
     cancelWaitingTimer(agentId, this.waitingTimers);
     cancelPermissionTimer(agentId, this.permissionTimers);

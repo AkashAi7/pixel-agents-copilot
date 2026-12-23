@@ -1,6 +1,6 @@
-import type { Author } from './model.js';
+import { type Author, LEAD_PALETTE, workerPalette } from './model.js';
 import { PixelAvatar } from './PixelAvatar.js';
-import { authorName, useTeam } from './teamContext.js';
+import { authorName } from './teamContext.js';
 
 export function Face({
   author,
@@ -11,7 +11,6 @@ export function Face({
   busy?: boolean;
   scale?: number;
 }) {
-  const team = useTeam();
   if (author.type === 'ci') {
     return (
       <span className="hq-face hq-face-ci" aria-hidden>
@@ -26,13 +25,10 @@ export function Face({
       </span>
     );
   }
-  const colors =
-    author.type === 'lead'
-      ? { palette: team.leadPalette, hueShift: 0 }
-      : team.workerPalette(author.worker);
+  const palette = author.type === 'lead' ? LEAD_PALETTE : workerPalette(author.worker);
   return (
     <span className="hq-face">
-      <PixelAvatar {...colors} busy={busy} scale={scale} label={authorName(author)} />
+      <PixelAvatar palette={palette} busy={busy} scale={scale} label={authorName(author)} />
     </span>
   );
 }

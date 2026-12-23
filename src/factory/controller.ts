@@ -233,6 +233,11 @@ export class FactoryController {
           if (typeof message.taskId !== 'string') throw new Error('Select a task.');
           factory.retry(message.taskId);
           break;
+        case 'requestChanges':
+          if (typeof message.taskId !== 'string' || typeof message.text !== 'string')
+            throw new Error('Select a ticket and describe the change.');
+          factory.requestChanges(message.taskId, message.text);
+          break;
         case 'integrate':
           if (typeof message.taskId !== 'string') throw new Error('Select a verified task.');
           // Merging only touches the factory's integration branch; the button is the approval.

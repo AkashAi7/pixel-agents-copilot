@@ -1,6 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
 
 import type { FactoryState } from '../../shared/factory.js';
+import { applyLiveMessage, type LiveAgent, type LiveMessage } from '../../shared/liveAgents.js';
 
 const now = Date.now();
 const running: FactoryState = {
@@ -112,6 +113,7 @@ const completed: FactoryState = {
 
 /** Emulates the extension bridge, capturing commands and replying with `state`. */
 async function bridge(page: Page, state: FactoryState) {
+  if (!state.run) state = { suggested: { setupCommand: '', verifyCommand: 'npm test' }, ...state };
   const messages: Array<Record<string, unknown>> = [];
   await page.exposeFunction('captureFactoryCommand', (message: Record<string, unknown>) =>
     messages.push(message),
@@ -132,31 +134,195 @@ async function bridge(page: Page, state: FactoryState) {
     all ? messages : messages.filter((message) => message.type === 'factoryCommand');
 }
 
-test('shows existing live sessions and activity without loading an office layout', async ({
-  page,
-}) => {
+/** Plays the extension host: applies session changes and publishes the result. */
+function live(page: Page) {
+  let agents: LiveAgent[] = [];
+  return async (...messages: LiveMessage[]) => {
+    for (const message of messages) agents = applyLiveMessage(agents, message, Date.now());
+    await page.evaluate(
+      (next) => window.postMessage({ type: 'agents', agents: next }, '*'),
+      agents,
+    );
+  };
+}
+
+test('shows a session’s activity, exchange and changed files', async ({ page }) => {
+  const commands = await bridge(page, { version: 1, run: null });
+  await page.goto('/');
+  await expect(page.getByText(/appear here on their own/)).toBeVisible();
+  const send = live(page);
+  const reply = `Added the export.\n${'Detail. '.repeat(100)}The end.`;
+  await send(
+    {
+      type: 'agentCreated',
+      id: 42,
+      label: 'Add CSV export',
+      agentSource: 'copilot',
+      isExternal: true,
+      workingDirectory: 'C:\\work\\shop',
+    },
+    { type: 'agentRecap', id: 42, prompt: 'Export the filtered rows', reply },
+    { type: 'agentRecap', id: 42, files: ['C:\\work\\shop\\src\\export.ts'] },
+    { type: 'agentToolStart', id: 42, toolId: 'read', status: 'Reading source' },
+  );
+  await expect(page.getByRole('heading', { name: 'Live sessions · 1' })).toBeVisible();
+  await page.getByRole('button', { name: 'Add CSV export: Reading source' }).click();
+  const details = page.getByRole('complementary', { name: 'Details' });
+  await expect(details.getByRole('region', { name: 'You asked' })).toContainText('filtered rows');
+  const latest = details.getByRole('region', { name: 'Latest reply' });
+  await expect(latest).not.toContainText('The end.');
+  await latest.getByRole('button', { name: 'Show more' }).click();
+  await expect(latest).toContainText('The end.');
+  await details.getByRole('button', { name: 'src\\export.ts' }).click();
+  await expect
+    .poll(() => commands(true).at(-1))
+    .toEqual({ type: 'openFile', id: 42, path: 'C:\\work\\shop\\src\\export.ts' });
+
+  await send({ type: 'agentRecap', id: 42, prompt: 'Now add tests' });
+  await expect(latest).toHaveCount(0);
+  await send({ type: 'agentClosed', id: 42 });
+  await expect(details.getByText('This session is no longer open.')).toBeVisible();
+  await expect(page.getByText(/appear here on their own/)).toBeVisible();
+});
+
+test('the host can open a session or the add dialog', async ({ page }) => {
   await bridge(page, { version: 1, run: null });
   await page.goto('/');
-  await page.evaluate(() => {
-    window.postMessage(
-      {
-        type: 'existingAgents',
-        agents: [42],
-        folderNames: { 42: 'example-project' },
-        agentSources: { 42: 'copilot' },
+  await live(page)({ type: 'agentCreated', id: 7, label: 'Claude Code #1' });
+  await page.evaluate(() => window.postMessage({ type: 'selectAgent', id: 7 }, '*'));
+  await expect(page.getByRole('heading', { name: 'Claude Code #1 · Claude Code' })).toBeVisible();
+  await page.evaluate(() => window.postMessage({ type: 'addAgent' }, '*'));
+  await expect(page.getByRole('dialog', { name: 'Add agent' })).toBeVisible();
+});
+
+test('adding an agent never asks for a room and reports what happened', async ({ page }) => {
+  const commands = await bridge(page, { version: 1, run: null });
+  await page.goto('/');
+  const open = page.getByRole('button', { name: '+ Agent' });
+  const dialog = page.getByRole('dialog', { name: 'Add agent' });
+  const reply = (error?: string, requestId = commands(true).at(-1)?.requestId) =>
+    page.evaluate(
+      (result) => {
+        window.postMessage({ type: 'agentLaunchResult', ...result }, '*');
       },
-      '*',
+      { error, requestId },
     );
-    window.postMessage(
-      { type: 'agentToolStart', id: 42, toolId: 'read', status: 'Reading source' },
-      '*',
-    );
+
+  await open.click();
+  await expect(dialog.getByText(/room|office/i)).toHaveCount(0);
+  await expect(dialog.getByRole('combobox')).toHaveCount(0);
+  await expect(dialog.getByRole('radio', { name: 'Copilot Chat' })).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(dialog.getByRole('radio', { name: 'Claude Code' })).toBeChecked();
+  await dialog.getByLabel('Task (optional)').fill('Fix the login test');
+  await dialog.getByRole('button', { name: 'Start agent' }).click();
+  await expect
+    .poll(() => commands(true).at(-1))
+    .toMatchObject({ type: 'launchAgent', target: 'claude', task: 'Fix the login test' });
+
+  await expect(dialog.getByRole('button', { name: 'Starting…' })).toBeDisabled();
+  await reply(undefined, 'an-earlier-launch');
+  await expect(dialog.getByRole('button', { name: 'Starting…' })).toBeVisible();
+  await reply('Copilot Chat is not available.');
+  await expect(dialog.getByRole('alert')).toHaveText('Copilot Chat is not available.');
+  await expect(dialog.getByLabel('Task (optional)')).toHaveValue('Fix the login test');
+
+  await dialog.getByRole('radio', { name: 'Custom command' }).check();
+  await expect(dialog.getByRole('button', { name: 'Start agent' })).toBeDisabled();
+  await dialog.getByLabel('Command', { exact: true }).fill('python run.py');
+  await dialog.getByRole('button', { name: 'Start agent' }).click();
+  await expect
+    .poll(() => commands(true).at(-1))
+    .toMatchObject({ type: 'launchAgent', target: 'custom', command: 'python run.py', name: '' });
+  await reply();
+  await expect(dialog).toHaveCount(0);
+  await expect(open).toBeFocused();
+
+  for (const [width, height] of [
+    [1400, 220],
+    [320, 300],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await open.click();
+    await expect(dialog.getByRole('button', { name: 'Start agent' })).toBeInViewport({ ratio: 1 });
+    await dialog.getByLabel('Task (optional)').scrollIntoViewIfNeeded();
+    await expect(dialog.getByLabel('Task (optional)')).toBeInViewport();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+  }
+});
+
+test('live sessions say what they need, stay distinguishable and can be dismissed', async ({
+  page,
+}) => {
+  const commands = await bridge(page, { version: 1, run: null });
+  await page.goto('/');
+  const send = live(page);
+  const card = (name: string | RegExp) => page.getByRole('button', { name });
+  await expect(page.getByLabel('Goal and acceptance criteria')).toBeVisible();
+  const chat = { type: 'agentCreated', agentSource: 'copilot', isExternal: true };
+  await send({ ...chat, id: 1, label: 'Fix login' });
+  await send({ ...chat, id: 2 });
+  await send({ ...chat, id: 3 });
+  await expect(card('Copilot Chat (2): No recent activity')).toBeVisible();
+  await expect(card('Copilot Chat (3): No recent activity')).toBeVisible();
+
+  await send({ type: 'agentStatus', id: 1, status: 'active' });
+  await expect(card('Fix login: Working…')).toBeVisible();
+  await send({ type: 'agentToolPermission', id: 1 });
+  await expect(card('Fix login: Needs your approval')).toBeVisible();
+  await send({ type: 'agentToolPermissionClear', id: 1 });
+  await send({ type: 'agentStatus', id: 1, status: 'waiting' });
+  await expect(card('Fix login: Done. Your turn.')).toBeVisible();
+  await send({ type: 'agentRenamed', id: 1, label: 'Fix sign-in' });
+  await card(/^Fix sign-in:/).click();
+  await page.getByRole('button', { name: 'Hide from HQ' }).click();
+  await expect.poll(() => commands(true).at(-1)).toEqual({ type: 'closeAgent', id: 1 });
+
+  await send({ type: 'agentCreated', id: 4, label: 'Claude Code #1', agentType: 'claude-cli' });
+  await send({ type: 'agentStatus', id: 4, status: 'failed' });
+  await card(/^Claude Code #1: Stopped with an error/).click();
+  await expect(page.getByRole('button', { name: 'Close terminal…' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message Claude Code #1' })).toHaveCount(0);
+});
+
+test('re-planning shows progress and cancelling keeps the plan and goal', async ({ page }) => {
+  const commands = await bridge(page, { version: 1, run: null });
+  await page.goto('/');
+  const show = (state: FactoryState) =>
+    page.evaluate((next) => window.postMessage({ type: 'factoryState', state: next }, '*'), state);
+  const goal = page.getByLabel('Goal and acceptance criteria');
+  const planning = { goal: 'Improve parser correctness', startedAt: now };
+  await goal.fill('Improve parser correctness');
+  await show({ version: 1, run: null, planning });
+  await expect(goal).toBeHidden();
+  await page.getByRole('button', { name: 'Cancel planning' }).click();
+  await expect.poll(() => commands().at(-1)?.action).toBe('cancelPlan');
+  await expect(goal).toHaveValue('Improve parser correctness');
+
+  await show(proposal);
+  await page.getByRole('button', { name: 'Remove PIX-2' }).click();
+  await show({ ...proposal, planning });
+  await expect(page.getByRole('region', { name: 'Proposed plan' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Cancel planning' })).toBeVisible();
+  await show(proposal);
+  await expect(page.getByLabel('Specialist for PIX-2')).toBeVisible();
+  await expect(page.getByLabel('Specialist for PIX-3')).toHaveCount(0);
+});
+
+test('asks for a check command when the repository has none', async ({ page }) => {
+  await bridge(page, {
+    version: 1,
+    run: null,
+    suggested: { setupCommand: '', verifyCommand: '' },
   });
-  await expect(page.getByRole('button', { name: 'example-project: Reading source' })).toBeVisible();
-  await expect(page.getByText('1 live session', { exact: true })).toBeVisible();
-  await page.evaluate(() => window.postMessage({ type: 'agentClosed', id: 42 }, '*'));
-  await expect(page.getByRole('button', { name: /example-project:/ })).toHaveCount(0);
-  await expect(page.getByText('Live sessions are detected automatically')).toBeVisible();
+  await page.goto('/');
+  await page.getByLabel('Goal and acceptance criteria').fill('Write a guide');
+  await expect(page.getByText(/No test command was found/)).toBeVisible();
+  const plan = page.getByRole('button', { name: 'Ask Tech Lead to plan' });
+  await expect(plan).toBeDisabled();
+  await page.getByLabel('Verification command').fill('make check');
+  await expect(plan).toBeEnabled();
 });
 
 test('keeps settings focused on sessions without leaving Team HQ', async ({ page }) => {
@@ -169,8 +335,10 @@ test('keeps settings focused on sessions without leaving Team HQ', async ({ page
   await expect(page.getByRole('button', { name: 'Layout', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Settings' }).click();
   const dialog = page.getByRole('dialog', { name: 'Settings' });
-  await expect(dialog.getByRole('checkbox', { name: 'Watch all sessions' })).toBeVisible();
-  await expect(dialog.getByText(/layout|furniture|asset directory/i)).toHaveCount(0);
+  await expect(
+    dialog.getByRole('checkbox', { name: 'Show sessions from all workspaces' }),
+  ).toBeVisible();
+  await expect(dialog.getByText(/layout|furniture|asset directory|room/i)).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Settings' })).toBeFocused();
   await expect(page.getByRole('heading', { name: 'Team setup' })).toBeVisible();
@@ -278,19 +446,13 @@ test('opens an individual live agent drawer and sends a direct message', async (
   await expect(
     page.getByRole('button', { name: /Tech Lead: What should we build next/ }),
   ).toBeVisible();
-  await page.evaluate(() => {
-    window.postMessage(
-      {
-        type: 'agentCreated',
-        id: 42,
-        folderName: 'Live Agent',
-        agentSource: 'claude',
-        agentType: 'claude-cli',
-        workingDirectory: 'C:\\my-project',
-        roomId: 'general',
-      },
-      '*',
-    );
+  await live(page)({
+    type: 'agentCreated',
+    id: 42,
+    folderName: 'Live Agent',
+    agentSource: 'claude',
+    agentType: 'claude-cli',
+    workingDirectory: 'C:\\my-project',
   });
 
   const desk = page.getByRole('button', { name: /Live Agent:/ });
@@ -334,24 +496,19 @@ test('observed Copilot opens only the selected session; transcript-only agents h
   const commands = await bridge(page, { version: 1, run: null });
   await page.goto('/');
   await expect(page.getByLabel('Goal and acceptance criteria')).toBeVisible();
-  await page.evaluate(() => {
-    for (const [id, folderName, agentSource] of [
-      [7, 'First chat', 'copilot'],
-      [8, 'Second chat', 'copilot'],
-      [9, 'Transcript', 'claude'],
-    ]) {
-      window.postMessage(
-        { type: 'agentCreated', id, folderName, agentSource, isExternal: true },
-        '*',
-      );
-    }
-  });
+  await live(page)(
+    ...[
+      { id: 7, folderName: 'First chat', agentSource: 'copilot' },
+      { id: 8, folderName: 'Second chat', agentSource: 'copilot' },
+      { id: 9, folderName: 'Transcript', agentSource: 'claude' },
+    ].map((agent) => ({ type: 'agentCreated', isExternal: true, ...agent })),
+  );
   await page.getByRole('button', { name: /^Second chat:/ }).click();
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Open conversation' }).click();
   expect(commands(true)).toContainEqual({ type: 'focusAgent', id: 8 });
   await page.getByRole('button', { name: /^Transcript:/ }).click();
-  await expect(page.getByText(/Transcript only/)).toBeVisible();
+  await expect(page.getByText(/you can follow it here but not reply/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Open conversation' })).toHaveCount(0);
 });
 
@@ -450,6 +607,15 @@ test('desks, pipeline, local reviews and messaging work at panel and narrow size
     action: 'openResult',
     taskId: 'first',
   });
+  await details.getByRole('button', { name: 'Request changes' }).click();
+  await details.getByLabel('What should change?').fill('Handle tabs too.');
+  await details.getByRole('button', { name: 'Send back' }).click();
+  expect(commands()).toContainEqual({
+    type: 'factoryCommand',
+    action: 'requestChanges',
+    taskId: 'first',
+    text: 'Handle tabs too.',
+  });
   await details.getByRole('button', { name: 'Merge' }).click();
   expect(commands()).toContainEqual({
     type: 'factoryCommand',
@@ -468,7 +634,9 @@ test('desks, pipeline, local reviews and messaging work at panel and narrow size
     taskId: 'second',
     text: 'why this approach?',
   });
-  await details.getByRole('radio', { name: 'Tell' }).click();
+  await details.getByRole('radio', { name: 'Ask' }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(details.getByRole('radio', { name: 'Tell' })).toBeChecked();
   await details.getByLabel('restart now').check();
   await input.fill('Use a hand-written parser.');
   await details.getByRole('button', { name: 'Send' }).click();

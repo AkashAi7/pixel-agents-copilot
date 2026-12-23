@@ -12,10 +12,23 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as readline from 'readline';
 import * as vscode from 'vscode';
 
-import { processCopilotLine } from './copilotTranscriptParser.js';
-import { inferRoomFromText } from './roomManager.js';
+import { sendCurrentAgentStatuses } from './agentManager.js';
+import type { CopilotWorkspace } from './copilotEvents.js';
+import {
+  COPILOT_EVENTS_FILE,
+  forgetCopilotPermissions,
+  processCopilotEvent,
+  readCopilotWorkspace,
+  summarizeCopilotEvents,
+} from './copilotEvents.js';
+import type { CopilotSessionSummary } from './copilotTranscriptParser.js';
+import { processCopilotLine, summarizeCopilotSession } from './copilotTranscriptParser.js';
+import { ownSessions } from './factory/ownSessions.js';
+import { endOfCompleteLines, readCompleteLines } from './jsonl.js';
+import type { MessageSink } from './liveFeed.js';
 import type { AgentState } from './types.js';
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -23,8 +36,16 @@ import type { AgentState } from './types.js';
 /** Only adopt files modified within this window (avoids re-showing stale old sessions) */
 const COPILOT_ACTIVE_THRESHOLD_MS = 30 * 60 * 1_000; // 30 minutes
 
-/** Remove Copilot agents whose file hasn't updated for this long (ms) */
-const COPILOT_STALE_TIMEOUT_MS = 10 * 60 * 1_000; // 10 minutes
+/** Remove idle Copilot agents after this long; they return as soon as the chat is used again. */
+const COPILOT_STALE_TIMEOUT_MS = COPILOT_ACTIVE_THRESHOLD_MS;
+
+/** A turn that stopped writing this long ago was interrupted rather than still running. */
+const COPILOT_TURN_TIMEOUT_MS = 2 * 60 * 1_000;
+
+const COPILOT_POLL_INTERVAL_MS = 2_000;
+
+/** Session folders checked at the same time on startup. */
+const FOLDER_BATCH = 32;
 
 /** Minimum file size to consider a session worth tracking */
 const COPILOT_MIN_SIZE_BYTES = 50;
@@ -35,7 +56,7 @@ const COPILOT_MIN_SIZE_BYTES = 50;
  * Returns the root workspaceStorage directory for the current VS Code installation.
  * Supports the stable "Code" and Insiders "Code - Insiders" builds.
  */
-export function getCopilotChatStorageRoot(): string[] {
+function getCopilotChatStorageRoot(): string[] {
   const home = os.homedir();
   const roots: string[] = [];
 
@@ -69,90 +90,52 @@ export function getCopilotChatStorageRoot(): string[] {
   });
 }
 
-/**
- * Enumerate all *.jsonl files in workspaceStorage\*\chatSessions\ that were
- * recently modified and are large enough to contain real activity.
- */
-function scanCopilotSessionFiles(storageRoots: string[]): string[] {
-  const results: string[] = [];
-  const now = Date.now();
-
-  for (const root of storageRoots) {
-    let workspaceDirs: string[];
+/** Every chatSessions directory under the given workspaceStorage roots. */
+function chatSessionDirs(storageRoots: string[]): string[] {
+  return storageRoots.flatMap((root) => {
     try {
-      workspaceDirs = fs
+      return fs
         .readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => path.join(root, d.name, 'chatSessions'));
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => path.join(root, entry.name, 'chatSessions'));
     } catch {
-      continue;
+      return [];
     }
+  });
+}
 
-    for (const sessionDir of workspaceDirs) {
-      let files: string[];
-      try {
-        if (!fs.existsSync(sessionDir)) continue;
-        files = fs
-          .readdirSync(sessionDir)
-          .filter((f) => f.endsWith('.jsonl'))
-          .map((f) => path.join(sessionDir, f));
-      } catch {
-        continue;
-      }
+/** Sessions of the Copilot agent live in their own folder, next to a description of their origin. */
+function usesEvents(file: string): boolean {
+  return path.basename(file) === COPILOT_EVENTS_FILE;
+}
 
-      for (const file of files) {
-        try {
-          const stat = fs.statSync(file);
-          if (stat.size < COPILOT_MIN_SIZE_BYTES) continue;
-          if (now - stat.mtimeMs > COPILOT_ACTIVE_THRESHOLD_MS) continue;
-          results.push(file);
-        } catch {
-          continue;
-        }
-      }
-    }
+function sessionFiles(directory: string): string[] {
+  try {
+    return fs
+      .readdirSync(directory)
+      .filter((file) => file.endsWith('.jsonl'))
+      .map((file) => path.join(directory, file));
+  } catch {
+    return [];
   }
-
-  return results;
 }
 
 // ── Internal state ─────────────────────────────────────────────────────────
 
+/** One key per file: VS Code and Node report Windows drive letters in different cases. */
+function fileKey(file: string): string {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 /** Tracks which Copilot session files are already being watched */
 const trackedCopilotFiles = new Set<string>();
 
-/** Files the user dismissed via the × button — won't be re-adopted */
-export const dismissedCopilotFiles = new Map<string, number>(); // path → timestamp
+/** Conversations hidden by the user, until this window reloads */
+const dismissedCopilotFiles = new Set<string>();
 
 /** FSWatcher disposables keyed by agentId — replaces the setInterval polling approach */
 const copilotFileWatcherDisposables = new Map<number, vscode.Disposable>();
-
-/**
- * When the user opens Copilot Chat from the "+Agent" button with a room selected,
- * the suggested room ID is stored here. The next Copilot session that gets adopted
- * will use this room ID instead of text inference.
- * Cleared after one use so subsequent auto-detections still use keyword inference.
- */
-let pendingCopilotRoomId: string | null = null;
-let pendingRoomIdExpiry = 0;
-const PENDING_ROOM_TTL_MS = 5 * 60 * 1_000; // 5 minutes
-
-/** Call this when the user opens Copilot Chat with a room suggestion. */
-export function setPendingCopilotRoomId(roomId: string): void {
-  pendingCopilotRoomId = roomId;
-  pendingRoomIdExpiry = Date.now() + PENDING_ROOM_TTL_MS;
-  console.log(`[Pixel Agents] Pending Copilot room ID set: ${roomId}`);
-}
-
-function consumePendingRoomId(): string | null {
-  if (pendingCopilotRoomId && Date.now() < pendingRoomIdExpiry) {
-    const id = pendingCopilotRoomId;
-    pendingCopilotRoomId = null;
-    return id;
-  }
-  pendingCopilotRoomId = null;
-  return null;
-}
 
 /**
  * One-time probe: activate the GitHub.copilot-chat extension and log its exported API surface.
@@ -195,7 +178,7 @@ function startCopilotFilePolling(
   agents: Map<number, AgentState>,
   _copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   // Use VS Code's FSWatcher for instant OS-level change notification.
   // This replaces the 500ms setInterval poll — reactions are now immediate.
@@ -222,33 +205,22 @@ function readCopilotNewLines(
   agentId: number,
   agents: Map<number, AgentState>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   const agent = agents.get(agentId);
   if (!agent) return;
 
   try {
-    const stat = fs.statSync(agent.jsonlFile);
-    if (stat.size <= agent.fileOffset) return; // no new data
+    if (fs.statSync(agent.jsonlFile).size <= agent.fileOffset) return; // no new data
 
-    const fd = fs.openSync(agent.jsonlFile, 'r');
-    const length = stat.size - agent.fileOffset;
-    const buf = Buffer.alloc(length);
-    fs.readSync(fd, buf, 0, length, agent.fileOffset);
-    fs.closeSync(fd);
-
-    agent.fileOffset = stat.size;
-
-    // Combine with any partial line buffered from previous read
-    const text = agent.lineBuffer + buf.toString('utf-8');
-    const lines = text.split('\n');
-
-    // Last element is an incomplete line (or empty) — buffer it
-    agent.lineBuffer = lines.pop() ?? '';
+    const { lines, offset } = readCompleteLines(agent.jsonlFile, agent.fileOffset);
+    agent.fileOffset = offset;
 
     for (const line of lines) {
       if (!line.trim()) continue;
-      processCopilotLine(agentId, line, agents, waitingTimers, webview);
+      if (usesEvents(agent.jsonlFile))
+        processCopilotEvent(agentId, line, agents, waitingTimers, webview);
+      else processCopilotLine(agentId, line, agents, waitingTimers, webview);
     }
   } catch {
     // File may have been deleted or moved — ignore silently
@@ -257,43 +229,29 @@ function readCopilotNewLines(
 
 // ── Agent creation ─────────────────────────────────────────────────────────
 
-/**
- * Read the first 8 KB of a Copilot session JSONL and extract any text that can
- * help infer the team room (e.g. first user message content).
- */
-function inferRoomIdFromFile(jsonlFile: string): string {
-  try {
-    const fd = fs.openSync(jsonlFile, 'r');
-    const buf = Buffer.alloc(8192);
-    const bytesRead = fs.readSync(fd, buf, 0, 8192, 0);
-    fs.closeSync(fd);
-    const text = buf.slice(0, bytesRead).toString('utf-8');
-    return inferRoomFromText(text);
-  } catch {
-    return 'general';
-  }
-}
-
 function createCopilotAgent(
   jsonlFile: string,
+  summary: CopilotSessionSummary,
+  read: { end: number; mtimeMs: number },
+  workspace: CopilotWorkspace | undefined,
   nextAgentIdRef: { current: number },
   agents: Map<number, AgentState>,
   copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
   persistAgents: () => void,
-  onAgentCreated?: (agent: AgentState) => void,
 ): void {
   const id = nextAgentIdRef.current++;
-  const sessionId = path.basename(jsonlFile, '.jsonl');
+  const sessionId = workspace
+    ? path.basename(path.dirname(jsonlFile))
+    : path.basename(jsonlFile, '.jsonl');
+  const agentType = !workspace ? 'copilot-chat' : workspace.chat ? 'copilot-agent' : 'copilot-cli';
 
-  // Start reading from the end of the file (don't replay history)
-  let fileOffset = 0;
-  try {
-    fileOffset = fs.statSync(jsonlFile).size;
-  } catch {
-    /* use 0 if stat fails */
-  }
+  // Follow on from where the summary stopped reading.
+  const fileOffset = read.end;
+  const interrupted =
+    summary.state === 'active' && Date.now() - read.mtimeMs > COPILOT_TURN_TIMEOUT_MS;
+  const state = interrupted ? undefined : summary.state;
 
   const agent: AgentState = {
     id,
@@ -301,8 +259,9 @@ function createCopilotAgent(
     terminalRef: undefined,
     isExternal: true,
     agentSource: 'copilot',
-    agentType: 'copilot-chat',
-    roomId: consumePendingRoomId() ?? inferRoomIdFromFile(jsonlFile),
+    agentType,
+    label: workspace?.title ?? summary.title,
+    workingDirectory: workspace?.cwd,
     projectDir: path.dirname(jsonlFile),
     jsonlFile,
     fileOffset,
@@ -313,9 +272,10 @@ function createCopilotAgent(
     activeSubagentToolIds: new Map(),
     activeSubagentToolNames: new Map(),
     backgroundAgentToolIds: new Set(),
-    isWaiting: false,
-    permissionSent: false,
+    isWaiting: state === 'waiting',
+    permissionSent: state === 'needsInput',
     hadToolsInTurn: false,
+    active: state === 'active',
     hookDelivered: false,
     lastDataAt: Date.now(),
     linesProcessed: 0,
@@ -326,20 +286,20 @@ function createCopilotAgent(
   agents.set(id, agent);
   persistAgents();
 
-  console.log(
-    `[Pixel Agents] Copilot agent ${id} created for ${path.basename(jsonlFile)} → room: ${agent.roomId ?? 'general'}`,
-  );
+  console.log(`[Pixel Agents] Copilot agent ${id} created for ${path.basename(jsonlFile)}`);
 
   webview?.postMessage({
     type: 'agentCreated',
     id,
     isExternal: true,
     agentSource: 'copilot',
-    agentType: 'copilot-chat',
-    roomId: agent.roomId ?? 'general',
+    agentType,
+    label: agent.label,
+    workingDirectory: agent.workingDirectory,
   });
-
-  onAgentCreated?.(agent);
+  const { prompt, reply, files } = summary;
+  webview?.postMessage({ type: 'agentRecap', id, prompt, reply, files, replay: true });
+  sendCurrentAgentStatuses(new Map([[id, agent]]), webview);
 
   startCopilotFilePolling(id, jsonlFile, agents, copilotPollingTimers, waitingTimers, webview);
   readCopilotNewLines(id, agents, waitingTimers, webview);
@@ -347,11 +307,34 @@ function createCopilotAgent(
 
 // ── Stale agent removal ────────────────────────────────────────────────────
 
+function forgetCopilotAgent(
+  agentId: number,
+  agents: Map<number, AgentState>,
+  copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  persistAgents: () => void,
+  webview: MessageSink | undefined,
+): void {
+  const agent = agents.get(agentId);
+  if (!agent) return;
+  trackedCopilotFiles.delete(fileKey(agent.jsonlFile));
+  copilotFileWatcherDisposables.get(agentId)?.dispose();
+  copilotFileWatcherDisposables.delete(agentId);
+  clearInterval(copilotPollingTimers.get(agentId));
+  copilotPollingTimers.delete(agentId);
+  clearTimeout(waitingTimers.get(agentId));
+  waitingTimers.delete(agentId);
+  forgetCopilotPermissions(agentId);
+  agents.delete(agentId);
+  persistAgents();
+  webview?.postMessage({ type: 'agentClosed', id: agentId });
+}
+
 function removeStaleCopilotAgents(
   agents: Map<number, AgentState>,
   copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
   persistAgents: () => void,
 ): void {
   const now = Date.now();
@@ -373,182 +356,239 @@ function removeStaleCopilotAgents(
 
     console.log(`[Pixel Agents] Removing stale Copilot agent ${id}`);
 
-    // Dispose FSWatcher for this agent
-    const fsw = copilotFileWatcherDisposables.get(id);
-    if (fsw) {
-      fsw.dispose();
-      copilotFileWatcherDisposables.delete(id);
-    }
-
-    const pt = copilotPollingTimers.get(id);
-    if (pt) {
-      clearInterval(pt);
-      copilotPollingTimers.delete(id);
-    }
-
-    const wt = waitingTimers.get(id);
-    if (wt) {
-      clearTimeout(wt);
-      waitingTimers.delete(id);
-    }
-
-    trackedCopilotFiles.delete(agent.jsonlFile);
-    agents.delete(id);
-    persistAgents();
-    webview?.postMessage({ type: 'agentClosed', id });
+    forgetCopilotAgent(id, agents, copilotPollingTimers, waitingTimers, persistAgents, webview);
   }
 }
 
 // ── Main scanner ───────────────────────────────────────────────────────────
 
+export interface CopilotScanner {
+  /** Applies a changed "all workspaces" setting: hides out-of-scope chats, finds new ones. */
+  rescan: () => void;
+  dispose: () => void;
+}
+
 /**
- * Start the periodic scanner that discovers active Copilot Chat sessions and
- * creates Pixel Agents characters for each one.
- *
- * Returns a cleanup function that stops all timers when the extension deactivates.
+ * Discovers Copilot conversations and follows them. Only this window's own chats are shown unless
+ * the user asked for every workspace.
  */
 export function startCopilotSessionScanning(
+  currentDir: string,
+  watchAll: { current: boolean },
   nextAgentIdRef: { current: number },
   agents: Map<number, AgentState>,
   copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
   persistAgents: () => void,
-  onAgentCreated?: (agent: AgentState) => void,
-): () => void {
+): CopilotScanner {
   const storageRoots = getCopilotChatStorageRoot();
-
-  if (storageRoots.length === 0) {
-    console.log('[Pixel Agents] No VS Code workspaceStorage directories found for Copilot adapter');
-    return () => {
-      /* nothing to clean up */
-    };
-  }
-
-  console.log(`[Pixel Agents] Copilot adapter watching: ${storageRoots.join(', ')}`);
-
-  // Helper: try to adopt a single candidate .jsonl file as a Copilot agent.
-  // Returns true when the file was adopted, dismissed, or ineligible (no retry needed).
-  // Returns false when the file exists but is too small — caller should retry later.
-  function tryAdoptFile(file: string): boolean {
-    const normalizedFile = path.resolve(file);
-    if (trackedCopilotFiles.has(normalizedFile)) return true;
-
-    const dismissedAt = dismissedCopilotFiles.get(normalizedFile);
-    if (dismissedAt) {
-      if (Date.now() - dismissedAt < 3 * 60 * 1_000) return true;
-      dismissedCopilotFiles.delete(normalizedFile);
-    }
-
-    for (const agent of agents.values()) {
-      if (path.resolve(agent.jsonlFile) === normalizedFile) {
-        trackedCopilotFiles.add(normalizedFile);
-        return true;
-      }
-    }
-
-    // Validate the file is active enough to adopt before creating an agent
-    try {
-      const stat = fs.statSync(normalizedFile);
-      if (stat.size < COPILOT_MIN_SIZE_BYTES) return false; // too small — signal caller to retry
-      if (Date.now() - stat.mtimeMs > COPILOT_ACTIVE_THRESHOLD_MS) return true; // stale, skip
-    } catch {
-      return true; // file gone — nothing to retry
-    }
-
-    trackedCopilotFiles.add(normalizedFile);
-    createCopilotAgent(
-      normalizedFile,
-      nextAgentIdRef,
-      agents,
-      copilotPollingTimers,
-      waitingTimers,
-      webview,
-      persistAgents,
-      onAgentCreated,
-    );
-    return true;
-  }
-
-  // 1. Initial scan: adopt any .jsonl files already active when the extension loads
-  for (const file of scanCopilotSessionFiles(storageRoots)) {
-    tryAdoptFile(file);
-  }
-
-  // 2. FSWatcher discovery: fires instantly (OS inotify/FSEvents/ReadDirectoryChanges)
-  //    when Copilot Chat creates a new session file — replaces the 3-second scan interval
-  const discoveryDisposables: vscode.Disposable[] = [];
-  for (const root of storageRoots) {
-    const fsw = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(vscode.Uri.file(root), '**/chatSessions/*.jsonl'),
-      false, // react to create events — new Copilot Chat sessions
-      true, // ignore change events — per-file FSWatcher handles those
-      true, // ignore delete events
-    );
-    fsw.onDidCreate((uri) => {
-      // Retry with back-off: Copilot Chat creates the file before writing to it,
-      // so the first attempt often finds it too small. Retry up to 6 times.
-      let retries = 0;
-      const attempt = () => {
-        if (tryAdoptFile(uri.fsPath)) return; // adopted or permanently skipped
-        retries++;
-        if (retries < 6) {
-          setTimeout(attempt, retries * 2_000); // 2 s, 4 s, 6 s, 8 s, 10 s
-        }
-      };
-      setTimeout(attempt, 500); // first try after 500 ms
+  let disposed = false;
+  const agentRoot = path.join(os.homedir(), '.copilot', 'session-state');
+  const inScope = (file: string, cwd?: string) => {
+    if (watchAll.current) return true;
+    if (!usesEvents(file)) return path.relative(currentDir, path.dirname(file)) === '';
+    return (vscode.workspace.workspaceFolders ?? []).some(({ uri }) => {
+      const relative = cwd && path.relative(uri.fsPath, cwd);
+      return relative !== undefined && !/^\.\.|^[a-z]:/i.test(relative);
     });
-    discoveryDisposables.push(fsw);
+  };
+
+  const reading = new Set<string>();
+
+  // A chat without a request yet is picked up by a later check.
+  async function tryAdoptFile(candidate: string): Promise<void> {
+    const file = path.resolve(candidate);
+    const key = fileKey(candidate);
+    let workspace: CopilotWorkspace | undefined;
+    const wanted = () =>
+      (inScope(file, workspace?.cwd) || (usesEvents(file) && !workspace)) &&
+      !ownSessions.has(path.basename(path.dirname(file))) &&
+      !trackedCopilotFiles.has(key) &&
+      !dismissedCopilotFiles.has(key);
+    if (!wanted() || reading.has(key)) return;
+    reading.add(key);
+    try {
+      const { size, mtimeMs } = await fs.promises.stat(file);
+      if (size < COPILOT_MIN_SIZE_BYTES || Date.now() - mtimeMs > COPILOT_ACTIVE_THRESHOLD_MS)
+        return;
+      if (usesEvents(file)) {
+        workspace = await readCopilotWorkspace(file);
+        const worktree = workspace.cwd?.includes(`${path.sep}pixel-factory${path.sep}`);
+        if (worktree || !wanted()) return;
+      }
+      const end = await endOfCompleteLines(file, size);
+      if (!end) return;
+      // Histories can exceed 100 MB, so they are streamed rather than read in one blocking call.
+      const lines = readline.createInterface({
+        input: fs.createReadStream(file, { end: end - 1 }),
+        crlfDelay: Infinity,
+      });
+      const summary = usesEvents(file)
+        ? await summarizeCopilotEvents(lines, workspace?.cwd)
+        : await summarizeCopilotSession(lines);
+      if (disposed || !summary.started || !wanted()) return;
+      trackedCopilotFiles.add(key);
+      createCopilotAgent(
+        file,
+        summary,
+        { end, mtimeMs },
+        workspace,
+        nextAgentIdRef,
+        agents,
+        copilotPollingTimers,
+        waitingTimers,
+        webview,
+        persistAgents,
+      );
+    } catch {
+      // The file was removed or is locked; the next check tries again.
+    } finally {
+      reading.delete(key);
+    }
   }
 
-  // 3. Stale cleanup — 60 s interval (was an implicit side-effect of the 3 s scan)
+  function scan(): void {
+    const directories = new Set([
+      currentDir,
+      ...(watchAll.current ? chatSessionDirs(storageRoots) : []),
+    ]);
+    for (const directory of directories)
+      for (const file of sessionFiles(directory)) void tryAdoptFile(file);
+  }
+
+  // Changes matter as much as creation: an old conversation can be picked up again at any time.
+  const patterns = storageRoots.map(
+    (root) => new vscode.RelativePattern(vscode.Uri.file(root), '**/chatSessions/*.jsonl'),
+  );
+  if (!storageRoots.some((root) => !path.relative(root, currentDir).startsWith('..'))) {
+    patterns.push(new vscode.RelativePattern(vscode.Uri.file(currentDir), '*.jsonl'));
+  }
+  const disposables: vscode.Disposable[] = patterns.map((pattern) => {
+    const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
+    watcher.onDidCreate((uri) => void tryAdoptFile(uri.fsPath));
+    watcher.onDidChange((uri) => void tryAdoptFile(uri.fsPath));
+    return watcher;
+  });
+  scan();
+
+  async function refreshTitle(id: number, agent: AgentState): Promise<void> {
+    try {
+      const { title } = await readCopilotWorkspace(agent.jsonlFile);
+      if (!title || title === agent.label || agents.get(id) !== agent) return;
+      agent.label = title;
+      webview?.postMessage({ type: 'agentRenamed', id, label: title });
+    } catch {
+      // The title is cosmetic; the next change tries again.
+    }
+  }
+
+  // There can be thousands of these folders, so those that already exist are checked once and then
+  // left to the file watcher. Only new ones, which it can miss, are checked again.
+  const knownFolders = new Set<string>();
+  let checkedExisting = false;
+  const newFolders = new Map<string, number>();
+  let listing = false;
+  async function scanAgentSessions(): Promise<void> {
+    if (listing) return;
+    listing = true;
+    try {
+      const added = (await fs.promises.readdir(agentRoot)).filter(
+        (folder) => !knownFolders.has(folder),
+      );
+      for (const folder of added) knownFolders.add(folder);
+      if (!checkedExisting) {
+        checkedExisting = true;
+        for (let i = 0; i < added.length && !disposed; i += FOLDER_BATCH)
+          await Promise.all(
+            added
+              .slice(i, i + FOLDER_BATCH)
+              .map((folder) => tryAdoptFile(path.join(agentRoot, folder, COPILOT_EVENTS_FILE))),
+          );
+        return;
+      }
+      for (const folder of added) newFolders.set(folder, Date.now());
+      for (const [folder, since] of newFolders) {
+        const file = path.join(agentRoot, folder, COPILOT_EVENTS_FILE);
+        await tryAdoptFile(file);
+        if (trackedCopilotFiles.has(fileKey(file)) || Date.now() - since > COPILOT_TURN_TIMEOUT_MS)
+          newFolders.delete(folder);
+      }
+    } catch {
+      // Copilot has not been used on this machine yet, so every folder that appears is new.
+      checkedExisting = true;
+    } finally {
+      listing = false;
+    }
+  }
+  const agentWatcher = vscode.workspace.createFileSystemWatcher(
+    new vscode.RelativePattern(vscode.Uri.file(agentRoot), `*/${COPILOT_EVENTS_FILE}`),
+    false,
+    false,
+    true,
+  );
+  agentWatcher.onDidCreate((uri) => void tryAdoptFile(uri.fsPath));
+  agentWatcher.onDidChange((uri) => void tryAdoptFile(uri.fsPath));
+  disposables.push(agentWatcher);
+  void scanAgentSessions();
+
+  // File events are not reliable for a folder that does not exist yet, which is the case before a
+  // workspace's first chat, so this window's own chats are also checked directly.
+  const pollTimer = setInterval(() => {
+    void scanAgentSessions();
+    for (const file of sessionFiles(currentDir)) void tryAdoptFile(file);
+    for (const [id, agent] of agents) {
+      if (agent.agentSource !== 'copilot') continue;
+      readCopilotNewLines(id, agents, waitingTimers, webview);
+      // A chat is often named after its last event, so the title is checked every time.
+      if (usesEvents(agent.jsonlFile)) void refreshTitle(id, agent);
+    }
+  }, COPILOT_POLL_INTERVAL_MS);
+
   const staleTimer = setInterval(() => {
     removeStaleCopilotAgents(agents, copilotPollingTimers, waitingTimers, webview, persistAgents);
   }, 60_000);
 
-  return () => {
-    for (const d of discoveryDisposables) d.dispose();
-    clearInterval(staleTimer);
+  return {
+    rescan() {
+      for (const [id, agent] of [...agents]) {
+        if (agent.agentSource === 'copilot' && !inScope(agent.jsonlFile, agent.workingDirectory))
+          forgetCopilotAgent(
+            id,
+            agents,
+            copilotPollingTimers,
+            waitingTimers,
+            persistAgents,
+            webview,
+          );
+      }
+      scan();
+      knownFolders.clear();
+      newFolders.clear();
+      checkedExisting = false;
+      void scanAgentSessions();
+    },
+    dispose() {
+      disposed = true;
+      for (const disposable of disposables) disposable.dispose();
+      clearInterval(pollTimer);
+      clearInterval(staleTimer);
+    },
   };
 }
 
-/**
- * Dismiss a Copilot agent (user closed it via ×).
- * Stops polling and prevents the file from being re-adopted.
- */
+/** Hides a conversation until this window reloads. The conversation itself is untouched. */
 export function dismissCopilotAgent(
   agentId: number,
   agents: Map<number, AgentState>,
   copilotPollingTimers: Map<number, ReturnType<typeof setInterval>>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
   persistAgents: () => void,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   const agent = agents.get(agentId);
   if (!agent || agent.agentSource !== 'copilot') return;
 
-  dismissedCopilotFiles.set(path.resolve(agent.jsonlFile), Date.now());
-  trackedCopilotFiles.delete(path.resolve(agent.jsonlFile));
-
-  // Dispose FSWatcher for this agent
-  const fsw = copilotFileWatcherDisposables.get(agentId);
-  if (fsw) {
-    fsw.dispose();
-    copilotFileWatcherDisposables.delete(agentId);
-  }
-
-  const pt = copilotPollingTimers.get(agentId);
-  if (pt) {
-    clearInterval(pt);
-    copilotPollingTimers.delete(agentId);
-  }
-  const wt = waitingTimers.get(agentId);
-  if (wt) {
-    clearTimeout(wt);
-    waitingTimers.delete(agentId);
-  }
-
-  agents.delete(agentId);
-  persistAgents();
-  webview?.postMessage({ type: 'agentClosed', id: agentId });
+  dismissedCopilotFiles.add(fileKey(agent.jsonlFile));
+  forgetCopilotAgent(agentId, agents, copilotPollingTimers, waitingTimers, persistAgents, webview);
 }

@@ -1,13 +1,12 @@
-import type * as vscode from 'vscode';
-
 import { PERMISSION_TIMER_DELAY_MS } from '../server/src/constants.js';
+import type { MessageSink } from './liveFeed.js';
 import type { AgentState } from './types.js';
 
 export function clearAgentActivity(
   agent: AgentState | undefined,
   agentId: number,
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   if (!agent) return;
 
@@ -33,6 +32,7 @@ export function clearAgentActivity(
   }
 
   agent.isWaiting = false;
+  agent.active = true;
   agent.permissionSent = false;
   cancelPermissionTimer(agentId, permissionTimers);
   webview?.postMessage({ type: 'agentToolsClear', id: agentId });
@@ -67,7 +67,7 @@ export function startWaitingTimer(
   delayMs: number,
   agents: Map<number, AgentState>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   cancelWaitingTimer(agentId, waitingTimers);
   const timer = setTimeout(() => {
@@ -101,7 +101,7 @@ export function startPermissionTimer(
   agents: Map<number, AgentState>,
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   permissionExemptTools: Set<string>,
-  webview: vscode.Webview | undefined,
+  webview: MessageSink | undefined,
 ): void {
   cancelPermissionTimer(agentId, permissionTimers);
   const timer = setTimeout(() => {

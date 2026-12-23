@@ -273,6 +273,11 @@ jobs:
         run: npx playwright install --with-deps chromium
         continue-on-error: true
 
+      # Unlike the VS Code tests below, these need no display or download, so a failure blocks.
+      - name: Team HQ Browser Tests
+        if: runner.os == 'Linux' && steps.install_playwright_deps.outcome == 'success'
+        run: npm run test:factory-ui -- hq.spec
+
       - name: E2E Tests
         id: e2e_test
         if: steps.install_playwright_deps.outcome == 'success'

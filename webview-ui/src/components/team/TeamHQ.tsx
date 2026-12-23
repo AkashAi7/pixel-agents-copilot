@@ -3,10 +3,11 @@ import './hq.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { FactoryMessage } from '../../../../shared/factory.js';
-import { isBusyPhase, needsCreativeReview } from '../../../../shared/factory.js';
+import { isBusyPhase, ticketsForYou } from '../../../../shared/factory.js';
+import type { ObservedAgent } from '../../../../shared/liveAgents.js';
 import { Drawer } from './Drawer.js';
 import { Floor, type Seat } from './Floor.js';
-import type { Command, ObservedAgent } from './model.js';
+import type { Command } from './model.js';
 import { TeamContext, type TeamContextValue } from './teamContext.js';
 
 interface Props {
@@ -14,15 +15,14 @@ interface Props {
   pending: boolean;
   command: Command;
   observed: ObservedAgent[];
-  workerPalette: (worker: number) => { palette: number; hueShift: number };
-  leadPalette: number;
   onNewAgent: () => void;
   onOpenSettings: () => void;
   onFocusAgent: (id: number) => void;
+  onCloseAgent: (id: number) => void;
   onMessageAgent: (id: number, text: string) => void;
 }
 
-/** Team HQ: the pixel team at their desks, the ticket pipeline, and a drawer for whoever you pick. */
+/** Team HQ: live sessions, the delivery team, the ticket pipeline, and a drawer for details. */
 export function TeamHQ(props: Props) {
   const { message, pending, command } = props;
   const root = useRef<HTMLDivElement>(null);
@@ -35,6 +35,16 @@ export function TeamHQ(props: Props) {
       root.current?.querySelector('.hq-drawer')?.scrollIntoView({ block: 'start' });
     }
   }, [narrow, seat, ticket]);
+
+  useEffect(() => {
+    const receive = ({ data }: MessageEvent<{ type?: string; id?: number }>) => {
+      if (data?.type !== 'selectAgent' || data.id === undefined) return;
+      setTicket(null);
+      setSeat({ kind: 'live', id: data.id });
+    };
+    window.addEventListener('message', receive);
+    return () => window.removeEventListener('message', receive);
+  }, []);
 
   useEffect(() => {
     command('state');
@@ -53,12 +63,7 @@ export function TeamHQ(props: Props) {
   const tasks = run?.tasks ?? [];
   const merged = tasks.filter((task) => task.phase === 'done').length;
   const busy = tasks.some((task) => isBusyPhase(task.phase));
-  const needsYou = tasks.filter(
-    (task) =>
-      task.phase === 'failed' ||
-      (task.phase === 'review' &&
-        (!run?.autoMerge || task.error || needsCreativeReview(task.role))),
-  );
+  const needsYou = ticketsForYou(run);
 
   const openTicket = useCallback((taskId: string) => {
     setSeat(null);
@@ -78,21 +83,10 @@ export function TeamHQ(props: Props) {
       run,
       pending,
       command,
-      workerPalette: props.workerPalette,
-      leadPalette: props.leadPalette,
       openTicket,
       messageTicket,
     }),
-    [
-      state,
-      run,
-      pending,
-      command,
-      props.workerPalette,
-      props.leadPalette,
-      openTicket,
-      messageTicket,
-    ],
+    [state, run, pending, command, openTicket, messageTicket],
   );
 
   const status = state?.planning
@@ -210,8 +204,8 @@ export function TeamHQ(props: Props) {
             <span className="hq-divider" aria-hidden />
             <button
               type="button"
-              className="hq-btn hq-btn-ghost"
-              title="Launch a separate session. Set factory capacity under Engineers."
+              className="hq-btn"
+              title="Start a Copilot, Claude Code or custom session"
               onClick={props.onNewAgent}
             >
               + Agent
@@ -243,7 +237,6 @@ export function TeamHQ(props: Props) {
             }}
             selectedTicket={ticket}
             onTicket={openTicket}
-            workerPalette={props.workerPalette}
           />
           <Drawer
             unavailable={message?.unavailable}
@@ -255,6 +248,7 @@ export function TeamHQ(props: Props) {
               setTicket(null);
             }}
             onFocusAgent={props.onFocusAgent}
+            onCloseAgent={props.onCloseAgent}
             onMessageAgent={props.onMessageAgent}
           />
         </div>

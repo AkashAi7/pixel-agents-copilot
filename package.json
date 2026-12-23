@@ -2,7 +2,7 @@
   "name": "pixel-agents-copilot",
   "displayName": "Pixel Agents (+ Copilot)",
   "description": "Team HQ for Claude Code and GitHub Copilot: follow live agents, chat with team members, and review local delivery runs.",
-  "version": "1.12.2",
+  "version": "1.13.0",
   "publisher": "AkashAi7",
   "repository": {
     "type": "git",
@@ -14,28 +14,65 @@
     "vscode": "^1.105.0"
   },
   "categories": [
+    "AI",
     "Other"
   ],
-  "activationEvents": [],
+  "keywords": [
+    "copilot",
+    "claude code",
+    "ai agents",
+    "agent monitor",
+    "multi-agent"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "pixel-agents.showPanel",
-        "title": "Pixel Agents: Show Panel"
+        "title": "Show Panel",
+        "category": "Pixel Agents"
       },
       {
-        "command": "pixel-agents.exportDefaultLayout",
-        "title": "Pixel Agents: Export Layout as Default"
+        "command": "pixel-agents.addAgent",
+        "title": "Add Agent…",
+        "category": "Pixel Agents",
+        "icon": "$(add)"
+      },
+      {
+        "command": "pixel-agents.goToAgent",
+        "title": "Go to Agent…",
+        "category": "Pixel Agents"
       }
     ],
-    "menus": {
-      "commandPalette": [
-        {
-          "command": "pixel-agents.exportDefaultLayout",
-          "when": "isDevelopment"
+    "keybindings": [
+      {
+        "command": "pixel-agents.goToAgent",
+        "key": "ctrl+k a",
+        "mac": "cmd+k a"
+      }
+    ],
+    "configuration": {
+      "title": "Pixel Agents",
+      "properties": {
+        "pixelAgents.notifications": {
+          "type": "string",
+          "enum": [
+            "needsYou",
+            "all",
+            "off"
+          ],
+          "enumDescriptions": [
+            "When an agent needs approval, an answer, or has failed.",
+            "Also when an agent finishes.",
+            "Never."
+          ],
+          "default": "needsYou",
+          "description": "Show a VS Code notification about live agents while Team HQ is closed."
         }
-      ]
+      }
     },
     "viewsContainers": {
       "panel": [
@@ -69,7 +106,6 @@
     "prepare": "husky",
     "lint": "eslint src server shared && cd webview-ui && eslint .",
     "lint:fix": "eslint src server shared --fix && cd webview-ui && eslint . --fix",
-    "import-tileset": "tsx scripts/import-tileset-cli.ts",
     "format": "prettier --write \"src/**/*.ts\" \"server/**/*.ts\" \"shared/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx,css}\" \"*.{js,mjs}\" \"webview-ui/*.{js,ts}\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"server/**/*.ts\" \"shared/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx,css}\" \"*.{js,mjs}\" \"webview-ui/*.{js,ts}\"",
     "test:webview": "cd webview-ui && npm test",

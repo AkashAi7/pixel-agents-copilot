@@ -2,22 +2,28 @@ import type { ReactNode } from 'react';
 
 import type { FactoryRun, FactoryState, FactoryTask } from '../../../../shared/factory.js';
 import { ENGINEER_MEMBERS, engineerCount, WORKSTREAMS } from '../../../../shared/factory.js';
+import {
+  type DeskState,
+  elapsedSince,
+  liveStatus,
+  type ObservedAgent,
+} from '../../../../shared/liveAgents.js';
+import { useNow } from '../../hooks/useNow.js';
 import { Face } from './Face.js';
 import {
   type Author,
   currentTicket,
   ENGINEERS,
   LEAD,
-  type ObservedAgent,
   stageOf,
   STAGES,
   statusOf,
   ticketKey,
+  workerPalette,
 } from './model.js';
 import { PixelAvatar } from './PixelAvatar.js';
 import { useTeam } from './teamContext.js';
 
-export type DeskState = 'idle' | 'busy' | 'checks' | 'needs' | 'done' | 'wait';
 export type Seat =
   | { kind: 'lead' }
   | { kind: 'dev'; worker: number }
@@ -87,7 +93,6 @@ interface FloorProps {
   onSeat: (seat: Seat | null) => void;
   selectedTicket: string | null;
   onTicket: (taskId: string) => void;
-  workerPalette: (worker: number) => { palette: number; hueShift: number };
 }
 
 function clip(text: string, max = 70): string {
@@ -167,7 +172,7 @@ function Workstreams() {
   );
 }
 
-/** The office floor: one desk per team member, plus the ticket pipeline underneath. */
+/** Live sessions first, then the delivery team and its ticket pipeline. */
 export function Floor({
   state,
   managedDisabled,
@@ -176,10 +181,10 @@ export function Floor({
   onSeat,
   selectedTicket,
   onTicket,
-  workerPalette,
 }: FloorProps) {
   const run = state?.run ?? null;
   const { command, pending } = useTeam();
+  const now = useNow();
   const count = engineerCount(run?.engineerCount ?? state?.engineerCount);
   const tasks = run?.tasks ?? [];
   const merged = tasks.filter((task) => task.phase === 'done').length;
@@ -227,9 +232,45 @@ export function Floor({
 
   return (
     <div className="hq-floor">
-      {!managedDisabled && <Workstreams />}
+      <section className="hq-section" aria-label="Live sessions">
+        <h2 className="hq-kicker">Live sessions{observed.length > 0 && ` · ${observed.length}`}</h2>
+        {observed.length === 0 ? (
+          <p className="hq-muted">
+            None yet. Copilot and Claude Code sessions in this workspace appear here on their own,
+            or choose + Agent to start one.
+          </p>
+        ) : (
+          <ul className="hq-desks" aria-label="Live sessions">
+            {observed.map((agent) => {
+              const { text, state: activity } = liveStatus(agent);
+              return (
+                <Desk
+                  key={agent.id}
+                  live
+                  avatar={
+                    <PixelAvatar
+                      palette={agent.palette}
+                      busy={activity === 'busy'}
+                      scale={2}
+                      label={agent.name}
+                    />
+                  }
+                  name={agent.name}
+                  role={[agent.kind, activity !== 'idle' && elapsedSince(agent.since, now)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  bubble={clip(text)}
+                  state={activity}
+                  selected={is({ kind: 'live', id: agent.id })}
+                  onClick={() => onSeat({ kind: 'live', id: agent.id })}
+                />
+              );
+            })}
+          </ul>
+        )}
+      </section>
       <div className="hq-roster">
-        <h2 className="hq-kicker">Team · {count + 2 + observed.length}</h2>
+        <h2 className="hq-kicker">Delivery team · {count + 2}</h2>
         {!managedDisabled && !run && !state?.proposal && !state?.planning && (
           <label>
             Engineers
@@ -250,12 +291,10 @@ export function Floor({
           </label>
         )}
         <span className="hq-fine">
-          {observed.length === 0
-            ? 'Live sessions are detected automatically'
-            : `${observed.length} live ${observed.length === 1 ? 'session' : 'sessions'}`}
+          {managedDisabled ? 'Needs a trusted Git repository' : 'Plans, builds and checks tickets'}
         </span>
       </div>
-      <ul className="hq-desks" aria-label="Team">
+      <ul className="hq-desks" aria-label="Delivery team">
         <Desk
           disabled={managedDisabled}
           avatar={<Face author={{ type: 'lead' }} busy={!!state?.planning} scale={2} />}
@@ -274,7 +313,7 @@ export function Floor({
               key={worker}
               avatar={
                 <PixelAvatar
-                  {...workerPalette(worker)}
+                  palette={workerPalette(worker)}
                   busy={desk.state === 'busy'}
                   scale={2}
                   label={ENGINEERS[worker].name}
@@ -299,34 +338,6 @@ export function Floor({
           selected={is({ kind: 'ci' })}
           onClick={() => onSeat({ kind: 'ci' })}
         />
-        {observed.map((agent, index) => {
-          const active = agent.tools.find((tool) => !tool.done);
-          return (
-            <Desk
-              key={agent.id}
-              live={index === 0}
-              avatar={
-                <PixelAvatar
-                  palette={agent.palette}
-                  hueShift={agent.hueShift}
-                  busy={!!active}
-                  scale={2}
-                  label={agent.name}
-                />
-              }
-              name={agent.name}
-              role={`${agent.kind} session`}
-              bubble={
-                active?.permissionWait
-                  ? 'Needs your approval'
-                  : clip(active?.status ?? agent.status ?? 'Idle')
-              }
-              state={active?.permissionWait ? 'needs' : active ? 'busy' : 'idle'}
-              selected={is({ kind: 'live', id: agent.id })}
-              onClick={() => onSeat({ kind: 'live', id: agent.id })}
-            />
-          );
-        })}
       </ul>
       {run && (
         <h2 className="hq-kicker">
@@ -363,6 +374,7 @@ export function Floor({
           })}
         </ol>
       )}
+      {!managedDisabled && <Workstreams />}
     </div>
   );
 }

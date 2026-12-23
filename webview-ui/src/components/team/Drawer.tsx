@@ -7,7 +7,9 @@ import {
   isBusyPhase,
   MAX_ATTEMPTS,
 } from '../../../../shared/factory.js';
+import type { ObservedAgent } from '../../../../shared/liveAgents.js';
 import type { Seat } from './Floor.js';
+import { LiveView } from './LiveView.js';
 import {
   buildTimeline,
   currentTicket,
@@ -16,7 +18,6 @@ import {
   ENGINEERS,
   LEAD,
   type Message,
-  type ObservedAgent,
   statusOf,
   ticketKey,
   timeOf,
@@ -31,10 +32,11 @@ interface Props {
   observed: ObservedAgent[];
   onClose: () => void;
   onFocusAgent: (id: number) => void;
+  onCloseAgent: (id: number) => void;
   onMessageAgent: (id: number, text: string) => void;
 }
 
-/** Context for whatever is selected on the floor: a person, a ticket, or the decision whiteboard. */
+/** Details for the selected person or ticket, or the decision whiteboard. */
 export function Drawer({
   unavailable,
   seat,
@@ -42,6 +44,7 @@ export function Drawer({
   observed,
   onClose,
   onFocusAgent,
+  onCloseAgent,
   onMessageAgent,
 }: Props) {
   const { state, run, openTicket, command, pending } = useTeam();
@@ -82,7 +85,7 @@ export function Drawer({
       <p role="status">Checking workspace…</p>
     );
   } else if (!run && !seat) {
-    title = state?.proposal ? 'Review the plan' : state?.planning ? 'Planning' : 'New goal';
+    title = state?.planning ? 'Planning' : state?.proposal ? 'Review the plan' : 'New goal';
     body = <></>;
   } else if (task && run) {
     title = `${ticketKey(run, task.id)} · ${task.title}`;
@@ -124,9 +127,19 @@ export function Drawer({
     );
   } else if (seat?.kind === 'live') {
     const agent = observed.find((entry) => entry.id === seat.id);
+    title = 'Session closed';
+    body = <p className="hq-muted">This session is no longer open.</p>;
     if (agent) {
-      title = `${agent.name} · ${agent.kind}`;
-      body = <LiveView agent={agent} onFocusAgent={onFocusAgent} onMessageAgent={onMessageAgent} />;
+      title = agent.name === agent.kind ? agent.name : `${agent.name} · ${agent.kind}`;
+      body = (
+        <LiveView
+          key={agent.id}
+          agent={agent}
+          onFocusAgent={onFocusAgent}
+          onCloseAgent={onCloseAgent}
+          onMessageAgent={onMessageAgent}
+        />
+      );
     }
   }
 
@@ -147,13 +160,16 @@ export function Drawer({
       </header>
       {intake && (
         <div className="hq-drawer-body" hidden={!!seat}>
-          {state.proposal ? (
-            <ProposalPanel key={state.proposal.createdAt} proposal={state.proposal} />
-          ) : state.planning ? (
-            <Planning />
-          ) : (
-            <GoalForm />
+          {/* Hidden rather than unmounted, so cancelling a plan keeps what was typed. */}
+          {state.planning && <Planning />}
+          {state.proposal && (
+            <div hidden={!!state.planning}>
+              <ProposalPanel key={state.proposal.createdAt} proposal={state.proposal} />
+            </div>
           )}
+          <div hidden={!!state.planning || !!state.proposal}>
+            <GoalForm />
+          </div>
           {state.directories && <WorkFolders />}
         </div>
       )}
@@ -543,108 +559,6 @@ function LeadView({ messages }: { messages: Message[] }) {
           </button>
         </div>
       </form>
-    </>
-  );
-}
-
-function LiveView({
-  agent,
-  onFocusAgent,
-  onMessageAgent,
-}: {
-  agent: ObservedAgent;
-  onFocusAgent: (id: number) => void;
-  onMessageAgent: (id: number, text: string) => void;
-}) {
-  const [text, setText] = useState('');
-  const active = agent.tools.filter((tool) => !tool.done);
-  const recent = agent.tools
-    .filter((tool) => tool.done)
-    .slice(-8)
-    .reverse();
-  return (
-    <>
-      <p className="hq-folders">
-        Working directory:{' '}
-        {agent.workingDirectory ? (
-          <code>{agent.workingDirectory}</code>
-        ) : (
-          'Not reported by this session.'
-        )}{' '}
-        Live sessions do not use factory worktrees.
-      </p>
-      <p className="hq-muted">
-        {agent.source === 'copilot'
-          ? 'Continue in this specific Copilot conversation in VS Code.'
-          : agent.external
-            ? 'Transcript only. Reply in the original session; no terminal is attached here.'
-            : 'Messages go to this agent’s terminal. Replies appear there.'}
-      </p>
-      {(!agent.external || agent.source === 'copilot') && (
-        <button
-          type="button"
-          className="hq-btn hq-btn-primary"
-          onClick={() => onFocusAgent(agent.id)}
-        >
-          Open conversation
-        </button>
-      )}
-      {!agent.external && agent.source !== 'copilot' && (
-        <form
-          className="hq-box"
-          aria-label={`Message ${agent.name}`}
-          onSubmit={(event) => {
-            event.preventDefault();
-            const body = text.trim();
-            if (!body) return;
-            onMessageAgent(agent.id, body);
-            setText('');
-          }}
-        >
-          <label htmlFor={`hq-live-message-${agent.id}`} className="sr-only">
-            Message {agent.name}
-          </label>
-          <div className="hq-row">
-            <textarea
-              id={`hq-live-message-${agent.id}`}
-              rows={2}
-              maxLength={2000}
-              value={text}
-              placeholder={`Message ${agent.name}…`}
-              onChange={(event) => setText(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
-              }}
-            />
-            <button type="submit" className="hq-btn hq-btn-primary" disabled={!text.trim()}>
-              Send
-            </button>
-          </div>
-        </form>
-      )}
-      <p className="hq-kicker">Now</p>
-      {active.length === 0 && <p className="hq-muted">No tool running.</p>}
-      <ul className="hq-tools">
-        {active.map((tool) => (
-          <li key={tool.toolId} data-wait={tool.permissionWait || undefined}>
-            <span className="hq-pulse" aria-hidden />
-            {tool.permissionWait ? `Waiting for approval · ${tool.status}` : tool.status}
-          </li>
-        ))}
-      </ul>
-      {recent.length > 0 && (
-        <>
-          <p className="hq-kicker">Recently</p>
-          <ul className="hq-tools hq-done">
-            {recent.map((tool) => (
-              <li key={tool.toolId}>{tool.status}</li>
-            ))}
-          </ul>
-        </>
-      )}
     </>
   );
 }
