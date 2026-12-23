@@ -26,6 +26,7 @@
 - Reopening the panel could close the terminal of an agent that was waiting for you.
 - A Claude Code task could be typed before the CLI was ready, with stray quotes. A missing CLI looked like an idle agent.
 - **Open** on a notification showed the panel but not the agent if the panel had been opened and hidden before.
+- The delivery team could not merge when Git had no name and email configured.
 - A Copilot update could be lost if it was read while still being written.
 - Copilot sessions stopped updating after a reload and did not return after being idle.
 - Re-planning hid its progress, and cancelling a plan lost the goal you typed.

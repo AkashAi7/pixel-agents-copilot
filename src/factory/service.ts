@@ -1245,7 +1245,12 @@ export class FactoryService {
         throw new Error('Integration worktree is dirty. Inspect it before retrying integration.');
       }
       merging = true;
-      await git(run.worktree, ['merge', '--no-ff', '--no-commit', task.revision!], signal);
+      // Git asks for an identity here even though this does not commit.
+      await git(
+        run.worktree,
+        [...COMMIT_IDENTITY, 'merge', '--no-ff', '--no-commit', task.revision!],
+        signal,
+      );
       const candidateTree = await git(run.worktree, ['write-tree'], signal);
       if (run.setupCommand)
         await this.checkCommand(

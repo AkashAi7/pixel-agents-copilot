@@ -66,6 +66,15 @@ const writeWorker: FactoryWorker = async ({ cwd, prompt }) => {
   return `Created ${file}`;
 };
 
+// Merges must work for someone who never told Git their name, as on a fresh machine.
+Object.assign(process.env, {
+  GIT_CONFIG_GLOBAL: path.join(os.tmpdir(), 'pixel-factory-no-git-config'),
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_KEY_0: 'user.useConfigOnly',
+  GIT_CONFIG_VALUE_0: 'true',
+});
+
 async function waitUntil(service: FactoryService, phases: string[]) {
   await vi.waitFor(
     () => {
@@ -508,6 +517,8 @@ describe('factory harness', () => {
     const prompts: string[] = [];
     const { service } = await fixture(async (request) => {
       prompts.push(request.prompt);
+      // Identical work committed within the same second would get the same revision.
+      fs.writeFileSync(path.join(request.cwd, 'attempt.txt'), String(prompts.length));
       return writeWorker(request);
     });
     await service.create({ ...draft, tasks: ['Implement left'] });
