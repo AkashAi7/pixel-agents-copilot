@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,6 +13,7 @@ import {
   readCopilotEvent,
   workstreamUrl,
 } from '../../shared/factory.js';
+import type { BoardConnection } from '../../src/agensh.js';
 import { git, runProcess } from '../../src/factory/process.js';
 import type { FactoryWorker } from '../../src/factory/service.js';
 import {
@@ -93,6 +95,92 @@ afterEach(async () => {
 });
 
 describe('factory harness', () => {
+  it('exchanges Agensh notes across concurrent tickets and rejects stale writes', async () => {
+    function call(board: BoardConnection, name: string, args = {}) {
+      const request = {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      };
+      const response = execFileSync(board.command, board.args, {
+        input: JSON.stringify(request) + '\n',
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      return JSON.parse(response).result as { isError: boolean; content: { text: string }[] };
+    }
+    let first: BoardConnection | undefined;
+    let read = false;
+    const { service } = await fixture(async (request) => {
+      const { board, prompt, workerTools } = request;
+      if (!board) throw new Error('No Agensh MCP connection.');
+      expect(workerTools).toEqual(['pixel-agensh(read_board)', 'pixel-agensh(post_note)']);
+      if (prompt.includes('You own PIX-1.')) {
+        expect(call(board, 'post_note', { kind: 'FACT', text: 'Checks passed' }).isError).toBe(
+          true,
+        );
+        expect(
+          call(board, 'post_note', { kind: 'SUGGESTION', text: 'change=x | evidence=pending' })
+            .isError,
+        ).toBe(true);
+        expect(
+          call(board, 'post_note', { kind: 'OBSERVED', text: 'Left uses UTF-8' }).isError,
+        ).toBe(false);
+        first = board;
+        await vi.waitFor(() => expect(read).toBe(true), { timeout: 8000 });
+      } else {
+        await vi.waitFor(() => expect(first).toBeDefined(), { timeout: 8000 });
+        const text = call(board, 'read_board').content[0].text;
+        expect(text).toContain('[PIX-1 / CLAIM]');
+        expect(text).toContain('[PIX-1 / OBSERVED] Left uses UTF-8');
+        await vi.waitFor(() => expect(service.snapshot().run?.peerNotes).toHaveLength(1), {
+          timeout: 4000,
+        });
+        read = true;
+      }
+      return writeWorker(request);
+    });
+    await service.create({ ...draft, agensh: true });
+    service.start();
+    await waitUntil(service, ['review', 'review']);
+    expect(service.snapshot().run?.peerNotes).toMatchObject([
+      { ticket: 1, attempt: 1, text: 'Left uses UTF-8' },
+    ]);
+    expect(call(first!, 'post_note', { kind: 'OBSERVED', text: 'late' }).isError).toBe(true);
+    service.stop();
+    service.archive();
+    await service.create(draft);
+    expect(service.snapshot().run?.agensh).toBeUndefined();
+    expect(call(first!, 'read_board').isError).toBe(true);
+  }, 35000);
+
+  it.skipIf(process.env.PIXEL_FACTORY_COPILOT_SMOKE !== '1')(
+    'posts through the Agensh MCP tools in an authenticated Copilot session',
+    async () => {
+      const { service } = await fixture(copilotWorker);
+      await service.create({
+        ...draft,
+        agensh: true,
+        goal: 'Check the local team board with synthetic data.',
+        tasks: [
+          'Call read_board and post_note with kind OBSERVED and text "Greeting ready". Create greeting.txt with hello. Do not edit check.cjs.',
+        ],
+      });
+      service.start();
+      await vi.waitFor(
+        () => {
+          const run = service.snapshot().run!;
+          if (run.tasks[0].error) throw new Error(run.tasks[0].error);
+          expect(run.tasks[0].phase).toBe('review');
+          expect(run.peerNotes).toContainEqual(expect.objectContaining({ text: 'Greeting ready' }));
+        },
+        { timeout: 100000, interval: 500 },
+      );
+    },
+    120000,
+  );
+
   it('requires a designer asset and human review before an explicit clean branch handoff', async () => {
     const { service, directory } = await fixture(async ({ cwd, prompt }) => {
       expect(prompt).toContain('keyboard navigation');

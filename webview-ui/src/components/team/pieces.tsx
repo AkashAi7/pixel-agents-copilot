@@ -171,9 +171,34 @@ function Specialist({
   );
 }
 
+function AgenshOption({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label className="hq-check hq-agensh-option">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span>
+        <strong>Share a local Agensh board</strong>
+        <span className="hq-muted">
+          Workers can exchange findings while they edit. Requires Python 3.10+.
+        </span>
+      </span>
+    </label>
+  );
+}
+
 export function ProposalPanel({ proposal }: { proposal: FactoryProposal }) {
   const { pending, command } = useTeam();
   const [tasks, setTasks] = useState(proposal.tasks);
+  const [agensh, setAgensh] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
   const [autoMerge, setAutoMerge] = useState(false);
   const remove = (index: number) =>
@@ -265,6 +290,7 @@ export function ProposalPanel({ proposal }: { proposal: FactoryProposal }) {
           </ul>
         </>
       )}
+      <AgenshOption checked={agensh} onChange={setAgensh} />
       <label className="hq-check">
         <input
           type="checkbox"
@@ -286,6 +312,7 @@ export function ProposalPanel({ proposal }: { proposal: FactoryProposal }) {
                 setupCommand: proposal.setupCommand,
                 verifyCommand: proposal.verifyCommand,
                 sequential: false,
+                ...(agensh ? { agensh } : {}),
                 autoMerge,
                 summary: proposal.summary,
                 tasks: tasks.map((task) => task.title),
@@ -341,6 +368,7 @@ export function GoalForm() {
   const [taskText, setTaskText] = useState('');
   const [roles, setRoles] = useState<string[]>([]);
   const [sequential, setSequential] = useState(false);
+  const [agensh, setAgensh] = useState(false);
   const tickets = (text: string) =>
     text
       .split('\n')
@@ -378,6 +406,7 @@ export function GoalForm() {
             draft: {
               ...draft,
               sequential,
+              ...(agensh ? { agensh } : {}),
               autoMerge,
               tasks,
               ...(selected.some((role) => role !== 'Engineer')
@@ -436,6 +465,7 @@ export function GoalForm() {
               Run in order after each local merge
             </label>
           )}
+          <AgenshOption checked={agensh} onChange={setAgensh} />
           <label className="hq-check">
             <input
               type="checkbox"

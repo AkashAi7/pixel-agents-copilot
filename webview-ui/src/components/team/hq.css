@@ -1438,6 +1438,28 @@
   font-size: 11px;
 }
 
+.hq-agensh {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.hq-agensh .hq-link {
+  text-align: left;
+  white-space: normal;
+}
+
+.hq-check.hq-agensh-option {
+  align-items: flex-start;
+  white-space: normal;
+}
+
+.hq-agensh-option strong {
+  display: block;
+  color: var(--text);
+}
+
 /* Intake */
 
 .hq-goal,

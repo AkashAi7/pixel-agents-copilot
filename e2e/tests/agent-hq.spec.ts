@@ -247,6 +247,44 @@ test('Agent HQ follows this workspace’s Copilot chats and leaves the others ou
   }
 });
 
+test('Agent HQ prepares a local Agensh board before start approval', async ({}, testInfo) => {
+  const session = await launchVSCode(testInfo.title);
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: session.workspaceDir });
+    git('init', '--quiet');
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@localhost',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'Fixture',
+    );
+    await waitForWorkbench(session.window);
+    await openPixelAgentsPanel(session.window);
+    const frame = await getPixelAgentsFrame(session.window);
+    await frame.getByRole('button', { name: 'Write tickets myself' }).click();
+    await frame.getByLabel('Goal and acceptance criteria').fill('Check the board');
+    await frame.getByLabel('Tickets, one per line').fill('One\nTwo');
+    await frame.getByLabel('Verification command').fill('node --version');
+    await frame.getByLabel(/Share a local Agensh board/).check();
+    await frame.getByRole('button', { name: 'Create & start' }).click();
+    const file = path.join(session.workspaceDir, '.git', 'pixel-factory', 'state.json');
+    await expect
+      .poll(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).run, {
+        timeout: 20000,
+      })
+      .toMatchObject({ agensh: true, status: 'paused', peerNotes: [] });
+    await session.window.keyboard.press('Escape');
+  } finally {
+    await session.cleanup();
+  }
+});
+
 test('Agent HQ opens settings in place and messages an individual agent', async ({}, testInfo) => {
   const session = await launchVSCode(testInfo.title);
   const { window, mockLogFile } = session;

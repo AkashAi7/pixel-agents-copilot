@@ -563,6 +563,51 @@ function LeadView({ messages }: { messages: Message[] }) {
   );
 }
 
+function AgenshBoard() {
+  const { run, openTicket } = useTeam();
+  if (!run?.agensh) return null;
+  const active = run.tasks.filter((task) =>
+    ['gathering', 'working', 'verifying'].includes(task.phase),
+  );
+  const notes = [...(run.peerNotes ?? [])].sort((a, b) => b.timestamp - a.timestamp);
+  return (
+    <section className="hq-agensh" aria-label="Local Agensh board">
+      <p className="hq-kicker">
+        Agensh · {active.length} active · {notes.length} notes
+      </p>
+      {active.map((task) => (
+        <button key={task.id} className="hq-link" onClick={() => openTicket(task.id)}>
+          {ticketKey(run, task.id)} · {engineerName(task.worker)} · {task.title}
+        </button>
+      ))}
+      {!notes.length && <p className="hq-muted">No peer notes yet.</p>}
+      <ul className="hq-notes" aria-live="polite">
+        {notes.slice(0, 6).map((note) => {
+          const task = run.tasks[note.ticket - 1];
+          return (
+            <li className="hq-note" key={`${note.ticket}-${note.attempt}-${note.timestamp}`}>
+              <small>
+                {task && (
+                  <button className="hq-link" onClick={() => openTicket(task.id)}>
+                    PIX-{note.ticket}
+                  </button>
+                )}
+                {' · '}
+                {note.kind === 'SUGGESTION' ? 'Suggestion' : 'Observation'} ·{' '}
+                {timeOf(note.timestamp)}
+              </small>
+              <span>{note.text}</span>
+            </li>
+          );
+        })}
+      </ul>
+      {notes.length > 6 && (
+        <p className="hq-muted">Showing the latest six. Open run audit for all notes.</p>
+      )}
+    </section>
+  );
+}
+
 function Whiteboard() {
   const { run, command, openTicket } = useTeam();
   const [title, setTitle] = useState('');
@@ -571,6 +616,7 @@ function Whiteboard() {
   const decisions = [...(run?.decisions ?? [])].reverse();
   return (
     <div className="hq-whiteboard">
+      <AgenshBoard />
       <p className="hq-muted">
         Select a team member for a direct conversation, or a ticket to review its files and checks.
       </p>

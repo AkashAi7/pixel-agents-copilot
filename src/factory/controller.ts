@@ -42,7 +42,7 @@ async function confirmStart(factory: FactoryService): Promise<boolean> {
     `Start the team? Concurrent Copilot engineers: up to ${engineerCount(run.engineerCount)}. Each uses your account and a separate local worktree. Worktrees are not a security sandbox.`,
     {
       modal: true,
-      detail: `Setup: ${run.setupCommand || '(none)'}\nChecks: ${run.verifyCommand}\nThese commands execute locally. Your current branch is never changed and nothing is pushed.`,
+      detail: `Setup: ${run.setupCommand || '(none)'}\nChecks: ${run.verifyCommand}\n${run.agensh ? 'Agensh: allow workers to read and post shared notes via a local Python MCP server for this goal.\n' : ''}These commands execute locally. Your current branch is never changed and nothing is pushed.`,
     },
     'Start team',
   );

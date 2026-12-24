@@ -2,7 +2,7 @@
   "name": "pixel-agents-copilot",
   "displayName": "Pixel Agents (+ Copilot)",
   "description": "Team HQ for Claude Code and GitHub Copilot: follow live agents, chat with team members, and review local delivery runs.",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "publisher": "AkashAi7",
   "repository": {
     "type": "git",

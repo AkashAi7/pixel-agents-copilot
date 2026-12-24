@@ -1,9 +1,43 @@
 const esbuild = require('esbuild');
+const { createHash } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
+
+// Bundle the standalone MIT-licensed board modules, not the Docker services.
+async function buildAgensh() {
+  const revision = 'b1b4a11e67d5dae759240b56c2babbbbf1344f73';
+  const files = {
+    LICENSE: 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383',
+    'core/board-service/shared_lessons.py':
+      '19cf790e820c4fe8061f2086bc6f622bcc74f4c696413ac8deea57f1dd6ec562',
+    'core/board-service/verifier.py':
+      '91e7918f9e5c2f524b7d5dd4e23c71bfb333630a91494b63c1c8684c1f0a4b40',
+  };
+  const directory = path.join(__dirname, 'dist', 'agensh');
+  fs.mkdirSync(directory, { recursive: true });
+  const hash = (data) => createHash('sha256').update(data).digest('hex');
+  await Promise.all(
+    Object.entries(files).map(async ([file, digest]) => {
+      const target = path.join(directory, path.basename(file));
+      if (fs.existsSync(target) && hash(fs.readFileSync(target)) === digest) return;
+      const response = await fetch(
+        `https://raw.githubusercontent.com/microsoft/Agensh/${revision}/${file}`,
+        { signal: AbortSignal.timeout(30000) },
+      );
+      if (!response.ok) throw new Error(`Agensh ${file}: HTTP ${response.status}`);
+      const data = Buffer.from(await response.arrayBuffer());
+      if (hash(data) !== digest) throw new Error(`Agensh checksum mismatch: ${file}`);
+      fs.writeFileSync(target, data);
+    }),
+  );
+  fs.copyFileSync(
+    path.join(__dirname, 'src', 'factory', 'board.py'),
+    path.join(directory, 'board.py'),
+  );
+}
 
 /**
  * Copy assets folder to dist/assets
@@ -74,6 +108,7 @@ const esbuildProblemMatcherPlugin = {
 };
 
 async function main() {
+  await buildAgensh();
   const ctx = await esbuild.context({
     entryPoints: ['src/extension.ts'],
     bundle: true,

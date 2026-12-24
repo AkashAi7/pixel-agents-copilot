@@ -388,6 +388,7 @@ test('assigns design and demo specialists in delivery order', async ({ page }) =
   await page.getByLabel('Specialist for PIX-2').selectOption('Demo producer');
   await page.getByLabel('Tickets, one per line').fill('Design the landing page\nRecord a tour');
   await page.getByLabel('Run in order after each local merge').check();
+  await page.getByLabel(/Share a local Agensh board/).check();
   await page.getByRole('button', { name: /^Tech Lead:/ }).click();
   await expect(page.getByRole('textbox', { name: 'Message Tech Lead' })).toBeVisible();
   await page.getByRole('button', { name: 'Back to whiteboard' }).click();
@@ -399,7 +400,11 @@ test('assigns design and demo specialists in delivery order', async ({ page }) =
     .poll(() => commands().at(-1))
     .toMatchObject({
       action: 'create',
-      draft: { sequential: true, plan: [{ role: 'Designer' }, { role: 'Demo producer' }] },
+      draft: {
+        agensh: true,
+        sequential: true,
+        plan: [{ role: 'Designer' }, { role: 'Demo producer' }],
+      },
     });
 });
 
@@ -518,6 +523,9 @@ test('approving an edited plan starts the team with consistent dependencies', as
   const plan = page.getByRole('region', { name: 'Proposed plan' });
   await expect(plan.getByText('after PIX-1, PIX-2')).toBeVisible();
   const autoMerge = plan.getByLabel('Auto-merge when checks pass');
+  const board = plan.getByLabel(/Share a local Agensh board/);
+  await expect(board).not.toBeChecked();
+  await board.check();
   await expect(autoMerge).not.toBeChecked();
   await autoMerge.check();
   await plan.getByRole('button', { name: 'Remove PIX-2' }).click();
@@ -525,11 +533,36 @@ test('approving an edited plan starts the team with consistent dependencies', as
   const create = commands().find((message) => message.action === 'create');
   expect(create?.start).toBe(true);
   expect(create?.draft).toMatchObject({
+    agensh: true,
     autoMerge: true,
     tasks: ['A', 'C'],
     plan: [{ dependsOn: [] }, { dependsOn: [0] }],
     decisions: [{ title: 'Split by file' }],
   });
+});
+
+test('shows active Agensh claims and links notes to their tickets in a narrow panel', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 620 });
+  await bridge(page, {
+    ...running,
+    run: {
+      ...running.run!,
+      agensh: true,
+      peerNotes: [
+        { ticket: 1, attempt: 1, kind: 'OBSERVED', text: 'UTF-8 parser', timestamp: now },
+      ],
+    },
+  });
+  await page.goto('/');
+  const board = page.getByRole('region', { name: 'Local Agensh board' });
+  await expect(board).toContainText('1 active');
+  await expect(board).toContainText('Validate interface');
+  await expect(board).toContainText('UTF-8 parser');
+  expect(await board.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await board.getByRole('button', { name: 'PIX-1' }).click();
+  await expect(page.getByRole('heading', { name: 'PIX-1 · Implement parser' })).toBeVisible();
 });
 
 test('workspace shortcuts open saved links or request configuration without passing URLs', async ({

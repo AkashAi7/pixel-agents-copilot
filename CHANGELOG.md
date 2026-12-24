@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.14.0
+
+- **Optional local Agensh board** for delivery teams. Enable it when reviewing a plan or writing tickets to share observations and suggestions while workers are still editing.
+- Follow active claims and recent notes on the Team HQ whiteboard. Open a note's ticket or review the history in the run audit.
+- Uses Microsoft Agensh's shared-context engine and verifier with local Copilot CLI workers. Python 3.10+ is needed only for this option. No Docker, remote cluster or global MCP configuration required.
+
 ## v1.13.0
 
 ### Changed

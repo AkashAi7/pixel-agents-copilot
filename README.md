@@ -68,6 +68,9 @@ merged until you say so.
 <p align="center"><sub>Sample data.</sub></p>
 
 - **You approve the plan** before any code is written.
+- **Workers can share findings as they go.** Enable **Share a local Agensh board** when
+  reviewing a plan or writing tickets. Follow claims and notes on the whiteboard.
+  This optional feature needs Python 3.10+ but no Docker or second machine.
 - **You review each ticket**: merge it, request changes, or ask the engineer why.
 - **Your branch stays untouched** until you choose to update it. Nothing is pushed.
 
@@ -136,6 +139,9 @@ Pixel Agents began as [pablodelucca/pixel-agents](https://github.com/pablodelucc
 [@pablodelucca](https://github.com/pablodelucca) and contributors, who created the original pixel
 art office, the Claude Code adapter and the extension it all runs on. This fork adds GitHub Copilot
 support and replaces the office with Team HQ.
+
+The optional local board uses the shared-context engine and note verifier from
+[Microsoft Agensh](https://github.com/microsoft/Agensh) under the MIT license.
 
 The characters are based on [Metro City](https://jik-a-4.itch.io/metrocity-free-topdown-character-pack) by JIK-A-4.
 

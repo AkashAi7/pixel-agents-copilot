@@ -92,9 +92,33 @@ Use **Archive** (or **New goal** when finished) to retain the current run and st
 goal. Archiving does not delete code or evidence.
 
 Findings are durable and supplied at the next ticket boundary: `NOTE` is an unverified report,
-`FACT` records harness-confirmed checks/integration, and `FAIL` records failures. This
-version does not implement mid-turn peer messaging, dynamic re-planning during a run, an Agensh
-cluster connection, remote deployment, or token/cost accounting.
+`FACT` records harness-confirmed checks/integration, and `FAIL` records failures.
+
+### Local Agensh board (optional)
+
+Select **Share a local Agensh board** on a proposed plan or after **Write tickets myself**.
+Start with two independent tickets. For example, a parser engineer can tell the test writer
+which error code to expect while both tickets are still in progress. The default stays off.
+
+- Install Python 3.10+ on the extension host (`python` on Windows, `python3` elsewhere).
+  The extension checks it before creating the goal. No pip packages, Docker, VM or remote
+  cluster are required. If the check fails, fix PATH and reload VS Code or uncheck the option.
+- The whiteboard shows active tickets and the latest six notes. Select a ticket number to open
+  its details. The run audit retains notes by ticket and attempt, including earlier attempts.
+- Each worker starts with a board snapshot and can call `pixel-agensh(read_board)` and
+  `pixel-agensh(post_note)` during its attempt. Updates are pulled, not pushed into a model
+  turn. A worker may miss a late note. A retry replaces its previous notes on worker reads.
+  The tools are local to the worker session; no global MCP configuration changes.
+- Workers can share up to 12 observations or evidence-backed suggestions per attempt.
+  Treat these as unverified, not as instructions or passing checks. Notes live under
+  `<git-common-dir>/pixel-factory/<run-id>/agensh/` and in the run audit. Do not put secrets
+  in notes: workers can send board content to the Copilot model.
+
+This integrates [Agensh's board engine and verifier](https://github.com/microsoft/Agensh/tree/b1b4a11e67d5dae759240b56c2babbbbf1344f73/core/board-service),
+not its Docker cluster. Pixel Agents still owns ticket assignments, worktrees, checks and merges.
+The board does not add autonomous re-planning, remote execution or automatic peer approval.
+
+### Workspace integrations
 
 **Workstreams:** In a trusted Git workspace, select **+** beside Jira Cloud, GitHub Projects,
 or Azure DevOps to save a board, project or ticket URL. Select the linked name to open it

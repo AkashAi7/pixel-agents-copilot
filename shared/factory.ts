@@ -109,6 +109,7 @@ export interface FactoryDecision extends FactoryDecisionDraft {
 }
 
 export interface FactoryDraft {
+  agensh?: boolean;
   goal: string;
   tasks: string[];
   sequential: boolean;
@@ -191,6 +192,14 @@ export interface FactoryFinding {
   timestamp: number;
 }
 
+export interface PeerNote {
+  ticket: number;
+  attempt: number;
+  kind: 'OBSERVED' | 'SUGGESTION';
+  text: string;
+  timestamp: number;
+}
+
 export interface FactoryEvent {
   at: number;
   action: string;
@@ -204,6 +213,8 @@ export interface FactoryEvent {
 }
 
 export interface FactoryRun {
+  agensh?: boolean;
+  peerNotes?: PeerNote[];
   sourceBranch?: string;
   deliveredTo?: string;
   deliveryRevision?: string;
@@ -339,6 +350,7 @@ export function parseFactoryDraft(value: unknown): FactoryDraft {
     sequential: value.sequential,
     setupCommand: value.setupCommand.trim(),
     verifyCommand: value.verifyCommand.trim(),
+    ...(value.agensh === true ? { agensh: true } : {}),
     ...(value.autoMerge === true ? { autoMerge: true } : {}),
     ...(typeof value.summary === 'string' && value.summary.trim()
       ? { summary: value.summary.trim().slice(0, 4000) }

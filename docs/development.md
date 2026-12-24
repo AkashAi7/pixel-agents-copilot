@@ -10,6 +10,7 @@ Everything you need to build, run, test, and contribute to Pixel Agents.
 | npm             | v10+     | Bundled with Node 22             |
 | VS Code         | 1.105.0+ | Or any compatible fork           |
 | Claude Code CLI | latest   | Required for integration testing |
+| Python          | 3.10+    | Local Agensh board and its tests |
 
 ---
 
@@ -27,6 +28,10 @@ cd server && npm install && cd ..
 # Build everything
 npm run build
 ```
+
+The first build fetches two pinned Microsoft Agensh board modules and their MIT license
+from GitHub. The build checks SHA-256 before packaging, reusing verified files in
+`dist/agensh` on later builds. Run `node esbuild.js` after editing the Python adapter.
 
 Press **F5** in VS Code to run the full compile (host, webview, hooks and assets) and open the
 workspace in a separate **Extension Development Host**. The build does not update the installed

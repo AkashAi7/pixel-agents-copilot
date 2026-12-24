@@ -109,6 +109,18 @@ function isConversationEntry(value: unknown): value is FactoryThreadEntry {
 function isRun(value: unknown): value is FactoryRun {
   return (
     isRecord(value) &&
+    (value.agensh === undefined || typeof value.agensh === 'boolean') &&
+    (value.peerNotes === undefined ||
+      (Array.isArray(value.peerNotes) &&
+        value.peerNotes.every(
+          (note) =>
+            isRecord(note) &&
+            Number.isSafeInteger(note.ticket) &&
+            Number.isSafeInteger(note.attempt) &&
+            typeof note.timestamp === 'number' &&
+            typeof note.text === 'string' &&
+            (note.kind === 'OBSERVED' || note.kind === 'SUGGESTION'),
+        ))) &&
     Array.isArray(value.tasks) &&
     value.tasks.length > 0 &&
     value.tasks.every(isTask) &&
